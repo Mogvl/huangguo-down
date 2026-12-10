@@ -687,6 +687,23 @@ jobs:
           a.state.close()
           PY
 
+      - name: 验证列表页解析兜底
+        run: |
+          docker exec hgxz-ci python - <<'PY'
+          from HGXZ.core import parse_category_panel
+          # 正常面板
+          assert parse_category_panel('<div data-channel-panel="latest" data-panel-total="9"><a href="/video/1/">x</a><a href="/detail/2/">y</a></div>') == ([1,2], 9)
+          # 面板属性消失 -> 全页兜底
+          ids, total = parse_category_panel('<div class="grid"><a href="/video/3/">x</a><a href="/video/4/">y</a></div>')
+          assert ids == [3,4] and total is None, (ids, total)
+          # 面板存在但为空 -> 兜底扫全页
+          ids, total = parse_category_panel('<div data-channel-panel="latest" data-panel-total="7"></div><a href="/video/5/">z</a>')
+          assert ids == [5] and total == 7, (ids, total)
+          # 真空/反爬页 -> 仍为空
+          assert parse_category_panel('<html><body>访问过于频繁</body></html>') == ([], None)
+          print('OK 列表页解析兜底生效')
+          PY
+
       - name: 验证容器日志无异常
         run: |
           docker logs hgxz-ci 2>&1 | tee /tmp/ci.log
