@@ -704,6 +704,45 @@ jobs:
           print('OK 列表页解析兜底生效')
           PY
 
+      - name: 验证登录会话与进度日志
+        run: |
+          docker exec hgxz-ci python - <<'PY'
+          import pathlib, os
+          from HGXZ.site import HuangguoClient
+          from HGXZ.cli import apply_env_overrides
+
+          # 会话容器存在
+          c = HuangguoClient('http://127.0.0.1:1', 1, 5)
+          assert hasattr(c, '_cookies') and not c._logged_in
+
+          # 无凭据：不尝试登录
+          assert c.ensure_login() is None and not c._logged_in
+
+          # 环境变量注入账号
+          cfg = {'site': {'base_url': 'http://127.0.0.1:1', 'categories': []},
+                 'download': {}, 'state': {}, 'log': {}}
+          os.environ['HGXZ_USERNAME'] = 'u1'
+          os.environ['HGXZ_PASSWORD'] = 'p1'
+          apply_env_overrides(cfg)
+          assert cfg['site']['username'] == 'u1'
+          assert cfg['site']['password'] == 'p1'
+          os.environ.pop('HGXZ_USERNAME'); os.environ.pop('HGXZ_PASSWORD')
+
+          # 空 video_url 时报错要提示登录
+          class FakeResp:
+              def read(self):
+                  import json
+                  return json.dumps({'status': 1, 'data': {'video_url': ''}}).encode()
+          c._request = lambda *a, **k: FakeResp().read()
+          try:
+              c.play_url(1, 1)
+              raise AssertionError('应当抛出 empty video_url')
+          except RuntimeError as exc:
+              assert 'empty video_url' in str(exc)
+              assert '登录' in str(exc), f'缺少登录提示: {exc}'
+          print('OK 登录会话与提示就绪')
+          PY
+
       - name: 验证容器日志无异常
         run: |
           docker logs hgxz-ci 2>&1 | tee /tmp/ci.log
