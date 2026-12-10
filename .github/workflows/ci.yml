@@ -787,6 +787,42 @@ jobs:
           print('OK 播放握手与 CDN 头透传正确')
           PY
 
+      - name: 验证已合并剧跳过详情页但不漏新集
+        run: |
+          docker exec hgxz-ci python - <<'PY'
+          import subprocess, pathlib
+          from HGXZ.state import StateDB
+          from HGXZ.cli import Archiver
+          lib = pathlib.Path('/tmp/mergedskip/短剧')
+          d = lib/'已合并剧 (全5集)'; d.mkdir(parents=True, exist_ok=True)
+          movie = d/'已合并剧 (全5集).mp4'
+          subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y','-f','lavfi','-i','testsrc=size=160x120:rate=10:duration=2','-f','lavfi','-i','sine=frequency=400:duration=2','-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac','-shortest',str(movie)], check=True)
+          size = movie.stat().st_size
+          cfg = {'site': {'base_url': 'http://127.0.0.1:1', 'categories': [
+                     {'name': 'AI成人短剧', 'path': '/x/', 'library': 'AI成人短剧'}]},
+                 'download': {'root': '/tmp/mergedskip', 'minimum_duration': 1},
+                 'merge': {}, 'state': {'database': '/tmp/mergedskip/s.sqlite3'},
+                 'log': {'directory': ''}}
+          a = Archiver(cfg)
+          # 已合并且覆盖声明集数 -> 跳过
+          a.state.upsert_album(1,'AI成人短剧','已合并剧',5,True,str(lib/'已合并剧 [huangguo-1]'))
+          a.state.mark_merge(1, str(movie), 5, size)
+          assert a._merged_and_intact(1) is True
+          # 站点新增到 7 集 -> 不能跳过
+          a.state.upsert_album(2,'AI成人短剧','已合并剧',7,True,str(lib/'已合并剧 [huangguo-2]'))
+          a.state.mark_merge(2, str(movie), 5, size)
+          assert a._merged_and_intact(2) is False, '有新集时不应跳过'
+          # 电影文件缺失 -> 不能跳过
+          a.state.upsert_album(3,'AI成人短剧','缺文件剧',5,True,str(lib/'缺文件剧 [huangguo-3]'))
+          a.state.mark_merge(3, str(lib/'缺文件剧 (全5集)/缺文件剧 (全5集).mp4'), 5, 100)
+          assert a._merged_and_intact(3) is False
+          # 无合并记录 -> 不能跳过
+          a.state.upsert_album(4,'AI成人短剧','未合并剧',3,True,str(lib/'未合并剧 [huangguo-4]'))
+          assert a._merged_and_intact(4) is False
+          print('OK 已合并剧跳过详情页且不漏新集')
+          a.state.close()
+          PY
+
       - name: 验证容器日志无异常
         run: |
           docker logs hgxz-ci 2>&1 | tee /tmp/ci.log
