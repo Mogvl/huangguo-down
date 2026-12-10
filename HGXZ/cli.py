@@ -637,6 +637,35 @@ class Archiver:
                 pass
         return self.root / library / f'{sanitize_filename(album.title)} [huangguo-{album.id}]'
 
+    def _merged_and_intact(self, album_id: int) -> bool:
+        """True when this show is merged, intact, and cannot have new episodes.
+
+        Skipping the detail page is only safe while the movie already covers
+        every episode the listing advertises: if the site added episodes, the
+        merged file is shorter than the show and the album must be checked so
+        the new episodes get downloaded and folded in.
+        """
+        try:
+            row = self.state.merge_row(album_id)
+            album = self.state.album_row(album_id)
+        except Exception:
+            return False
+        if not row or not row['path']:
+            return False
+        movie = Path(row['path'])
+        try:
+            if not movie.is_file() or movie.stat().st_size <= 0:
+                return False
+        except OSError:
+            return False
+        covered = int(row['merged_episodes'] or 0)
+        declared = int((album['episode_count'] if album else 0) or 0)
+        if covered <= 0 or declared <= 0:
+            return False
+        # The listing page is what discover() parsed, so declared is the count
+        # currently advertised; only skip when the movie already covers it.
+        return covered >= declared
+
     def _complete_and_fresh(self, album_id: int) -> bool:
         row = self.state.album_row(album_id)
         if row is None or not row['ended'] or row['episode_count'] < 1:
@@ -889,6 +918,16 @@ class Archiver:
             if index % 20 == 0 or index == 1:
                 LOG.info('同步进度 %d/%d', index, total_found)
             if not force and self._complete_and_fresh(album_id):
+                skipped_complete += 1
+                continue
+            # A merged show whose movie file is still on disk needs no detail
+            # page at all unless the user asked for this album explicitly:
+            # _complete_and_fresh cannot help here, because after merging the
+            # per-episode files are gone and the recorded counts no longer match
+            # what the site reports, so every merged show was re-fetched on every
+            # run -- 1947 detail page requests at 3s each is over an hour of
+            # pointless traffic.
+            if not force and self._merged_and_intact(album_id):
                 skipped_complete += 1
                 continue
             try:
