@@ -55,7 +55,10 @@ def parse_category_panel(source: str) -> tuple[list[int], int | None]:
     """
     panel_start = re.search(r'<[^>]+data-channel-panel=["\']latest["\'][^>]*>', source, re.I)
     if not panel_start:
-        return [], None
+        # The panel wrapper is a site implementation detail and has changed
+        # before; falling straight to an empty list made discover() report
+        # "discovered=0" with no explanation. Scan the whole page instead.
+        return _scan_album_links(source), _declared_total(source)
     tag_html = panel_start.group(0)
     tag_match = re.match(r'<\s*([a-zA-Z][\w:-]*)', tag_html)
     if not tag_match:
@@ -83,7 +86,31 @@ def parse_category_panel(source: str) -> tuple[list[int], int | None]:
         if album_id not in seen:
             seen.add(album_id)
             result.append(album_id)
+    if not result:
+        # Panel found but empty (layout change or a page that only renders the
+        # grid outside it): fall back to the whole document.
+        result = _scan_album_links(source)
     return result, total
+
+
+ALBUM_LINK = re.compile(r'href=["\']/(?:detail|video)/(\d+)/', re.I)
+
+
+def _scan_album_links(source: str) -> list[int]:
+    """Every album id linked from a page, in document order."""
+    seen: set[int] = set()
+    out: list[int] = []
+    for raw in ALBUM_LINK.findall(source or ''):
+        album_id = int(raw)
+        if album_id not in seen:
+            seen.add(album_id)
+            out.append(album_id)
+    return out
+
+
+def _declared_total(source: str) -> int | None:
+    match = re.search(r'data-panel-total=["\'](\d+)["\']', source or '', re.I)
+    return int(match.group(1)) if match else None
 
 
 def _meta(source: str, key: str, attr: str = 'name') -> str:

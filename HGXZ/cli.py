@@ -300,6 +300,19 @@ class Archiver:
                         break
                     raise
                 ids, page_total = parse_category_panel(html)
+                if not ids and page == 1:
+                    # "discovered=0" alone hides the real cause: an anti-bot
+                    # page, a redirect to the home page, or a layout change all
+                    # look identical in the log. Say what we actually received.
+                    LOG.warning(
+                        'category=%s page 1 returned no album links '
+                        '(length=%d, has_panel=%s, looks_like_challenge=%s); '
+                        'the listing layout or the site response changed',
+                        category['name'], len(html or ''),
+                        'data-channel-panel' in (html or ''),
+                        any(k in (html or '') for k in
+                            ('访问过于频繁', 'Just a moment', 'cf-browser',
+                             'captcha', '验证')))
                 if page_total is not None:
                     known_total = page_total
                 fresh = [i for i in ids if i not in category_ids]
