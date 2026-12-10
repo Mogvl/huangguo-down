@@ -92,6 +92,13 @@ def apply_env_overrides(config: dict) -> dict:
     attempts = _env_int('HGXZ_ATTEMPTS')
     if attempts is not None:
         site['attempts'] = attempts
+    # Playback requires a session; set these to download anything.
+    username = _env('HGXZ_USERNAME', 'HGXZ_USER')
+    if username:
+        site['username'] = username
+    password = _env('HGXZ_PASSWORD', 'HGXZ_PASS')
+    if password:
+        site['password'] = password
 
     # MEDIA_ROOT / DOWNLOAD_ROOT are the names NAS templates tend to use.
     root = _env('HGXZ_MEDIA_ROOT', 'MEDIA_ROOT', 'DOWNLOAD_ROOT')
@@ -256,6 +263,13 @@ class Archiver:
             backup_urls=site.get('backup_urls', []),
             attempts=int(site.get('attempts', 2)),
         )
+        # Playback now requires a session; anonymous play answers with an empty
+        # video_url. Log in up front when credentials are configured.
+        if site.get('username') and site.get('password'):
+            try:
+                self.client.login(site['username'], site['password'])
+            except Exception as exc:
+                LOG.warning('登录失败，将以匿名身份继续: %s', exc)
         self.root = Path(config['download']['root'])
         self.state = StateDB(Path(config['state']['database']))
         self.retries = int(config['download'].get('retries', 3))
@@ -300,6 +314,13 @@ class Archiver:
                         break
                     raise
                 ids, page_total = parse_category_panel(html)
+                # A full category with 1800+ albums needs dozens of pages and
+                # the request interval makes that minutes of silence, which
+                # looks like a hung sync in the WebUI. Report every page.
+                LOG.info('category=%s page %d: %d album(s)%s, total so far %d',
+                         category['name'], page, len(ids),
+                         f'/{page_total}' if page_total else '',
+                         len(category_ids) + len([i for i in ids if i not in category_ids]))
                 if not ids and page == 1:
                     # "discovered=0" alone hides the real cause: an anti-bot
                     # page, a redirect to the home page, or a layout change all
@@ -849,13 +870,22 @@ class Archiver:
         if only_id:
             found = [(only_id, self.config['site']['categories'][0])]
         else:
+            categories = self.config['site']['categories']
+            LOG.info('开始发现剧集：%d 个分类%s，逐页抓取中（每页约 %.0f 秒）',
+                     len(categories),
+                     '（' + '、'.join(c['name'] for c in categories) + '）',
+                     float(self.config['site'].get('request_interval', 3)))
             found = self.discover()
+            LOG.info('发现完成：共 %d 部待检查', len(found))
         if max_albums:
             found = found[:max_albums]
         results = []
         failures = 0
         skipped_complete = 0
-        for album_id, category in found:
+        total_found = len(found)
+        for index, (album_id, category) in enumerate(found, 1):
+            if index % 20 == 0 or index == 1:
+                LOG.info('同步进度 %d/%d', index, total_found)
             if not force and self._complete_and_fresh(album_id):
                 skipped_complete += 1
                 continue
@@ -1094,6 +1124,11 @@ def main() -> int:
             int(site.get('timeout', 30)),
             backup_urls=site.get('backup_urls', []),
         )
+        if site.get('username') and site.get('password'):
+            try:
+                client.login(site['username'], site['password'])
+            except Exception as exc:
+                LOG.warning('登录失败: %s', exc)
         state = StateDB(Path(config['state']['database']))
         try:
             result = rebuild(Path(config['download']['root']), client, state=state)

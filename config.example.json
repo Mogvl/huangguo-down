@@ -29,7 +29,10 @@
         "_comment": "site_name 是站点上该分类的实际名字；name 只作本地标签（library 决定文件夹名）。站点分类名与 name 不同时必须填，否则整类会被跳过"
       }
     ],
-    "attempts": 2
+    "attempts": 2,
+    "username": "",
+    "password": "",
+    "_credentials_comment": "站点现在要求登录才返回播放地址：匿名请求 play 接口只会拿到空 video_url，下载会报 empty video_url。把账号密码填在这里，或用环境变量 HGXZ_USERNAME / HGXZ_PASSWORD。"
   },
   "download": {
     "root": "/media",

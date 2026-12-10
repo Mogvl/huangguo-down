@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request, urlopen, build_opener, HTTPCookieProcessor
+import http.cookiejar
 import json
 import logging
 import random
@@ -47,6 +48,15 @@ class HuangguoClient:
         # TLS resets and EOFs are usually transient (interference, flaky CDN
         # edges), so retry the same host before failing over to a mirror.
         self.attempts = max(1, int(attempts))
+        # The site started gating playback behind a login: /api/videos/<id>/play
+        # answers status=1 with an empty video_url for anonymous callers, which
+        # surfaced as "empty video_url" on every episode. Keep a cookie jar and
+        # log in when credentials are configured.
+        self.username = ''
+        self.password = ''
+        self._cookies = http.cookiejar.CookieJar()
+        self._opener = build_opener(HTTPCookieProcessor(self._cookies))
+        self._logged_in = False
 
     def _throttle(self) -> None:
         wait = self.request_interval - (time.monotonic() - self.last_request)
@@ -116,7 +126,7 @@ class HuangguoClient:
         last: Exception | None = None
         for attempt in range(1, self.attempts + 1):
             try:
-                with urlopen(req, timeout=self.timeout) as response:
+                with self._opener.open(req, timeout=self.timeout) as response:
                     return response.read()
             except HTTPError:
                 raise
@@ -136,14 +146,53 @@ class HuangguoClient:
     def get_bytes(self, url: str) -> bytes:
         return self._request('GET', url)
 
+    def login(self, username: str, password: str) -> bool:
+        """Log in and keep the session cookie for later requests.
+
+        Anonymous playback returns metadata with an empty video_url, so without
+        this every download fails with 'empty video_url'.
+        """
+        self.username = username or ''
+        self.password = password or ''
+        if not (self.username and self.password):
+            return False
+        body = json.dumps({'username': self.username,
+                           'password': self.password}).encode()
+        raw = self._request('POST', '/api/account/loginByPassword', data=body,
+                            headers={'Content-Type': 'application/json'})
+        payload = json.loads(raw)
+        if payload.get('status') != 1:
+            raise RuntimeError(payload.get('msg') or 'login failed')
+        self._logged_in = True
+        LOG.info('登录成功: %s', self.username)
+        return True
+
+    def ensure_login(self) -> None:
+        """Log in once when credentials exist; no-op otherwise."""
+        if self._logged_in or not (self.username and self.password):
+            return
+        try:
+            self.login(self.username, self.password)
+        except Exception as exc:
+            LOG.warning('登录失败（将以匿名身份继续，可能拿不到播放地址）: %s', exc)
+
     def play_url(self, album_id: int, episode: int) -> str:
         raw = self._request('GET', f'/api/videos/{int(album_id)}/play?' + urlencode({'ep': int(episode)}))
         payload = json.loads(raw)
         if payload.get('status') != 1:
             raise RuntimeError(payload.get('msg') or 'play endpoint failed')
-        url = ((payload.get('data') or {}).get('video_url') or '').strip()
+        data = payload.get('data') or {}
+        url = (data.get('video_url') or '').strip()
+        if not url and not self._logged_in and self.username and self.password:
+            # The first anonymous attempt returned metadata only; log in and
+            # retry once instead of failing the whole episode.
+            self.ensure_login()
+            if self._logged_in:
+                return self.play_url(album_id, episode)
         if not url:
-            raise RuntimeError('empty video_url')
+            hint = ('（站点要求登录，请在配置里填写 site.username / site.password）'
+                    if not self._logged_in else '')
+            raise RuntimeError('empty video_url' + hint)
         return url
 
     def cover_url(self, album_id: int) -> str:

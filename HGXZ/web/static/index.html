@@ -784,6 +784,16 @@ async function retryAlbum(id){
 }
 
 /* ---------------- logs ---------------- */
+const seenLogKeys = new Set();
+function logKey(entry){
+  return (entry.timestamp || 0) + '|' + (entry.level || '') + '|' + (entry.message || '');
+}
+function rememberLogKey(key){
+  seenLogKeys.add(key);
+  // Keep the set bounded so a long-running page does not grow forever.
+  if (seenLogKeys.size > 4000) seenLogKeys.clear();
+}
+
 function connectWS(){
   if (ws && ws.readyState <= 1) return;
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -799,6 +809,12 @@ function connectWS(){
   ws.onmessage = (e) => {
     let entry; try { entry = JSON.parse(e.data); } catch(err) { return; }
     if (entry.keepalive) return;
+    // On connect the server replays its ring buffer, and loadInitialLogs()
+    // has already pulled the same records from /api/logs. Without this check
+    // every replayed line was rendered twice on the log page.
+    const key = logKey(entry);
+    if (seenLogKeys.has(key)) return;
+    rememberLogKey(key);
     allLogs.push(entry);
     if (allLogs.length > 2000) allLogs = allLogs.slice(-2000);
     if (matchesFilter(entry)) appendLogLine(entry);
@@ -840,6 +856,7 @@ async function loadInitialLogs(){
   try {
     const logs = await api('/api/logs?n=500');
     allLogs = logs;
+    logs.forEach((entry) => rememberLogKey(logKey(entry)));
     renderLogs();
   } catch(e) {}
 }
