@@ -743,6 +743,50 @@ jobs:
           print('OK 登录会话与提示就绪')
           PY
 
+      - name: 验证播放握手与 CDN 头透传
+        run: |
+          docker exec hgxz-ci python - <<'PY'
+          import json, pathlib
+          from unittest import mock
+          from HGXZ.site import HuangguoClient
+          import HGXZ.download as dl
+
+          # 握手响应带 streams.main 与 cdn 鉴权头
+          payload = {'status': 1, 'data': {
+              'manifest_method': 'GET',
+              'streams': {'main': 'https://cdn.example/v.m3u8', 'hevc': ''},
+              'cdn': {'m3u8Enabled': True, 'authKey': 'x-cdn-auth', 'authValue': 'abc123'},
+              'media_id': '', 'video_url': ''}}
+          calls = {}
+          def fake_request(method, path, **kw):
+              calls['method'] = method; calls['path'] = path; calls['data'] = kw.get('data')
+              return json.dumps(payload).encode()
+          c = HuangguoClient('http://127.0.0.1:1', 0, 5)
+          c._request = fake_request
+          url = c.play_url(16127, 1)
+          assert url == 'https://cdn.example/v.m3u8', url
+          assert calls['method'] == 'POST', calls['method']
+          assert '/episodes/1/playback' in calls['path'], calls['path']
+          assert calls['data'] == b'{}', calls['data']
+          assert c.cdn_auth == {'x-cdn-auth': 'abc123'}, c.cdn_auth
+
+          # _fetch 必须把 CDN 头带进请求
+          seen = {}
+          class Resp:
+              def read(self): return b'ok'
+              def __enter__(self): return self
+              def __exit__(self, *a): return False
+          def fake_open(req, timeout=None):
+              seen.update(req.headers)
+              return Resp()
+          with mock.patch.object(dl, 'urlopen', fake_open):
+              dl._fetch('https://cdn.example/x.ts', 'https://cdn.example/', 5,
+                        {'x-cdn-auth': 'abc123'})
+          # urllib 会把 header 名规范化成 X-cdn-auth
+          assert any(k.lower() == 'x-cdn-auth' for k in seen), seen
+          print('OK 播放握手与 CDN 头透传正确')
+          PY
+
       - name: 验证容器日志无异常
         run: |
           docker logs hgxz-ci 2>&1 | tee /tmp/ci.log
