@@ -791,8 +791,10 @@ class Archiver:
             for attempt in range(1, self.retries + 1):
                 try:
                     url = self.client.play_url(album.id, number)
-                    info = download_hls(url, video, self.client.base_url + '/',
-                                        self.minimum_duration, timeout=self.episode_timeout)
+                    info = download_hls(
+                        url, video, self.client.base_url + '/',
+                        self.minimum_duration, timeout=self.episode_timeout,
+                        headers=dict(getattr(self.client, 'cdn_auth', {}) or {}))
                     self.state.mark_episode(album.id, number, str(video), 'done',
                                             info.get('size', 0))
                     done += 1

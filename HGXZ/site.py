@@ -57,6 +57,9 @@ class HuangguoClient:
         self._cookies = http.cookiejar.CookieJar()
         self._opener = build_opener(HTTPCookieProcessor(self._cookies))
         self._logged_in = False
+        # CDN auth header handed out by the playback handshake; the m3u8 and its
+        # segments reject requests without it.
+        self.cdn_auth: dict[str, str] = {}
 
     def _throttle(self) -> None:
         wait = self.request_interval - (time.monotonic() - self.last_request)
@@ -144,7 +147,7 @@ class HuangguoClient:
         return self._request('GET', path).decode('utf-8', errors='replace')
 
     def get_bytes(self, url: str) -> bytes:
-        return self._request('GET', url)
+        return self._request('GET', url, headers=dict(self.cdn_auth))
 
     def login(self, username: str, password: str) -> bool:
         """Log in and keep the session cookie for later requests.
@@ -177,11 +180,27 @@ class HuangguoClient:
             LOG.warning('登录失败（将以匿名身份继续，可能拿不到播放地址）: %s', exc)
 
     def play_url(self, album_id: int, episode: int) -> str:
-        raw = self._request('GET', f'/api/videos/{int(album_id)}/play?' + urlencode({'ep': int(episode)}))
+        # The site replaced /api/videos/<id>/play with a signed playback
+        # handshake. The old GET still answers 200 with status=1 but every
+        # stream field is empty, which used to surface as "empty video_url".
+        # The new endpoint must be POSTed with a JSON body and returns
+        # data.streams.main (an .m3u8) plus the CDN auth header to send with it.
+        raw = self._request(
+            'POST', f'/api/videos/{int(album_id)}/episodes/{int(episode)}/playback',
+            data=b'{}', headers={'Content-Type': 'application/json'})
         payload = json.loads(raw)
         if payload.get('status') != 1:
-            raise RuntimeError(payload.get('msg') or 'play endpoint failed')
+            raise RuntimeError(payload.get('msg') or 'playback endpoint failed')
         data = payload.get('data') or {}
+        streams = data.get('streams') or {}
+        url = (streams.get('main') or '').strip()
+        # Remember the CDN header the playlist and its segments expect.
+        cdn = data.get('cdn') or {}
+        if cdn.get('authKey') and cdn.get('authValue'):
+            self.cdn_auth = {str(cdn['authKey']): str(cdn['authValue'])}
+        if url:
+            return url
+        # Fall back to the old field for a site that still populates it.
         url = (data.get('video_url') or '').strip()
         if not url and not self._logged_in and self.username and self.password:
             # The first anonymous attempt returned metadata only; log in and
