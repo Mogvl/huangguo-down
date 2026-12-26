@@ -758,6 +758,27 @@ def cleanup_merged(root: Path, state, *, dry_run: bool = False) -> dict:
                     except OSError as exc:
                         LOG.warning('cannot remove %s: %s', folder, exc)
             movie = keep_dir / f'{keep_dir.name}.mp4'
+            # If the merge row pointed at a smaller folder that was just
+            # removed, repoint it at the kept movie; otherwise the next sync
+            # sees a missing movie, treats every episode as un-downloaded and
+            # fetches the whole show again.
+            if (not dry_run and movie.is_file()
+                    and str(movie) != (row.get('path') or '')):
+                try:
+                    keep_count = _count(keep_dir)
+                    covered = state.merged_covered(row['album_id'], row)
+                    ledger = (set(range(1, keep_count + 1))
+                              if keep_count > 0 else covered)
+                    merged_count = (keep_count if keep_count > 0
+                                    else (max(covered) if covered else 0))
+                    state.mark_merge(row['album_id'], str(movie), merged_count,
+                                     movie.stat().st_size,
+                                     covered_episodes=sorted(ledger) if ledger else None)
+                    LOG.info('updated merge row %s: %s -> %s',
+                             row['album_id'], row.get('path'), movie)
+                except Exception as exc:
+                    LOG.warning('cannot update merge row %s: %s',
+                                row['album_id'], exc)
         movie_poster = movie.parent / f'{movie.stem}-poster.jpg'
         # NOTE: glob treats [huangguo-*] as a character class, so match the
         # show folder names with the ALBUM_PATTERN regex instead.

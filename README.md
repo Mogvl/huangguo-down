@@ -242,6 +242,15 @@ docker exec huangguo-down python -m HGXZ.cli --merge-existing --keep-episodes   
 
 不填路径时用配置里的媒体根目录，也可以显式指定：`--merge-existing /media/AI成人短剧`。
 
+### 清理历史遗留的重复电影目录
+
+旧版本的增量合并（第 5 集合出 `剧名 (全5集)/`，更新到第 6 集又合出 `剧名 (全6集)/`）不会删除旧的电影文件夹，目录里会同时留下好几版。现在的合并成功后会自动删掉旧的 `剧名 (全M集)/`；升级前已经留下的历史遗留可以用清理命令处理（只保留集数最大的最新版）：
+
+```bash
+docker exec huangguo-down python -m HGXZ.cli --cleanup-merged --cleanup-dry-run   # 先看会删什么
+docker exec huangguo-down python -m HGXZ.cli --cleanup-merged                    # 实际清理
+```
+
 ### 合并后音画不同步怎么办
 
 站点连载途中会换清晰度、音频参数、帧率和时间基。同一部剧里可能前面几集是 `720x1280 / 48kHz / 30fps`、后面几集是 `1080x1920 / 44.1kHz / 24fps`，直接 `-c copy` 拼接会让输出流沿用首集参数，后几集的音频或画面被错解（44.1k 当 48k 慢 8%，25fps 当 30fps 时间轴压缩），越往后面错得越多；ffmpeg 却仍返回 0，坏文件照样落盘。

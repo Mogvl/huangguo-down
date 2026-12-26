@@ -517,7 +517,11 @@ jobs:
           assert r['removed_duplicates'] == 2, f'应删2个: {r}'
           left = sorted(d.name for d in lib.iterdir() if d.is_dir())
           assert left == ['多版本剧 (全3集)'], f'应只留全3集: {left}'
-          print('OK 只保留最大集数:', left)
+          row5 = st.merge_row(5)
+          assert row5['path'] == str(lib/'多版本剧 (全3集)/多版本剧 (全3集).mp4'), row5['path']
+          assert row5['merged_episodes'] == 3, row5['merged_episodes']
+          assert st.merged_covered(5) == {1, 2, 3}, st.merged_covered(5)
+          print('OK 只保留最大集数且账本已改指新路径:', left)
 
           # merge_library：旧 (全2集) + 新 3 集分集 -> 只留 (全3集)
           lib2 = pathlib.Path('/tmp/dupf2/短剧')
