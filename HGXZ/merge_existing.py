@@ -599,21 +599,42 @@ def prune_stale_movie_folders(lib_root: Path, title: str, keep_dir: Path,
     return removed
 
 
-def _keyframe_sizes(path: Path, limit: int | None = None) -> list[str] | None:
-    """Distinct frame sizes seen among the video keyframes.
+def _keyframe_sizes(path: Path, *, duration: float = 0.0,
+                    episodes: int = 0,
+                    limit: int | None = None) -> list[str] | None:
+    """Distinct frame sizes among sampled video frames.
 
     A file merged with stream copy from episodes of different resolutions keeps
     one declared size in its header but carries frames of the other sizes; that
-    mismatch is what breaks playback. Keyframes are enough to spot it and are
-    much cheaper to scan than decoding everything. Returns None when the video
-    cannot be decoded at all (itself a sign of a corrupted merge).
+    mismatch is what breaks playback. Decoding every keyframe of a 1-2 hour
+    movie takes tens of seconds per file on a NAS (an audit of hundreds of
+    shows took hours), so probe a bounded set of positions with fast seeks
+    instead: a uniform grid plus the middle of each episode when the count is
+    known. Returns None when the video cannot be decoded at all (itself a sign
+    of a corrupted merge).
     """
-    cmd = ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
-           '-skip_frame', 'nokey', '-show_entries', 'frame=width,height',
-           '-of', 'csv=p=0', str(path)]
+    times: list[float] = []
+    if duration > 0:
+        points = {duration * (i + 0.5) / 12 for i in range(12)}
+        if 1 < episodes <= 32:
+            points.update(duration * (k + 0.5) / episodes
+                          for k in range(episodes))
+        times = sorted(t for t in points if 0 <= t < duration)
+    if times:
+        intervals = ','.join(f'{t:.3f}%+#1' for t in times)
+        cmd = ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+               '-skip_frame', 'nokey', '-show_entries', 'frame=width,height',
+               '-of', 'csv=p=0', '-read_intervals', intervals, str(path)]
+        timeout = 120
+    else:
+        # Duration unknown: fall back to scanning the whole file.
+        cmd = ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+               '-skip_frame', 'nokey', '-show_entries', 'frame=width,height',
+               '-of', 'csv=p=0', str(path)]
+        timeout = 600
     try:
         result = subprocess.run(cmd, check=True, capture_output=True,
-                                text=True, timeout=600)
+                                text=True, timeout=timeout)
     except Exception as exc:
         LOG.debug('cannot scan %s: %s', path, exc)
         return None
@@ -652,6 +673,8 @@ def audit_merged(root: Path, state, *, limit: int | None = None) -> dict:
     except Exception as exc:
         LOG.warning('cannot read merges: %s', exc)
         return report
+    LOG.info('audit merged: inspecting %d merge record(s)%s',
+             len(rows), f' (limit {limit})' if limit else '')
     for row in rows:
         if limit is not None and report['checked'] >= limit:
             break
@@ -663,20 +686,24 @@ def audit_merged(root: Path, state, *, limit: int | None = None) -> dict:
             report['missing'] += 1
             continue
         report['checked'] += 1
-        sizes = _keyframe_sizes(movie)
-        reasons = []
-        if sizes is None:
-            reasons.append('无法解码视频关键帧（文件可能已损坏）')
-        elif len(sizes) > 1:
-            reasons.append('分辨率不一致: ' + ' / '.join(sizes))
+        if report['checked'] % 100 == 0:
+            LOG.info('audit merged: %d checked, %d suspicious',
+                     report['checked'], len(report['suspicious']))
+        reasons: list[str] = []
+        duration = 0.0
+        video_dur = audio_dur = 0.0
+        meta_ok = False
         try:
             probe = subprocess.run([
                 'ffprobe', '-v', 'error', '-show_entries',
-                'stream=codec_type,duration,r_frame_rate,avg_frame_rate',
+                'format=duration:stream=codec_type,duration,r_frame_rate,avg_frame_rate',
                 '-of', 'json', str(movie)],
                 check=True, capture_output=True, text=True, timeout=120)
             payload = json.loads(probe.stdout)
-            video_dur = audio_dur = 0.0
+            try:
+                duration = float((payload.get('format') or {}).get('duration') or 0)
+            except (TypeError, ValueError):
+                duration = 0.0
             r_fps = avg_fps = 0.0
             for stream in payload.get('streams') or []:
                 kind = stream.get('codec_type')
@@ -693,14 +720,24 @@ def audit_merged(root: Path, state, *, limit: int | None = None) -> dict:
                         avg_fps = _fps_value(stream.get('avg_frame_rate'))
                 elif kind == 'audio' and not audio_dur:
                     audio_dur = value
+            meta_ok = True
             if video_dur and audio_dur and abs(video_dur - audio_dur) > 0.5:
                 reasons.append(f'音视频流时长差 {abs(video_dur - audio_dur):.1f} 秒')
             if r_fps and avg_fps and abs(avg_fps - r_fps) / r_fps > 0.05:
                 reasons.append(f'帧率异常（标称 {r_fps:.2f}，实际 {avg_fps:.2f}）')
         except Exception as exc:
             LOG.debug('cannot probe %s: %s', movie, exc)
-            if not reasons:
-                reasons.append('无法读取流信息（文件可能已损坏）')
+            reasons.append('无法读取流信息（文件可能已损坏）')
+        if meta_ok:
+            episodes = int(row.get('merged_episodes') or 0)
+            if not episodes:
+                episodes = episode_count_from_name(movie.stem)
+            sizes = _keyframe_sizes(movie, duration=duration or video_dur,
+                                    episodes=episodes)
+            if sizes is None:
+                reasons.append('无法解码视频关键帧（文件可能已损坏）')
+            elif len(sizes) > 1:
+                reasons.append('分辨率不一致: ' + ' / '.join(sizes))
         if reasons:
             report['suspicious'].append({
                 'album_id': row.get('album_id'),
