@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -468,6 +469,27 @@ def _backfill_merge_table(root: Path, state) -> int:
     merges table has no path for it, we upsert the path so the cover resolves.
     """
     pathed = 0
+    # Directory listings are cached per library folder: an unmerged album used
+    # to re-scan the whole library (thousands of entries, one stat each) for
+    # every row, which took minutes on a NAS.
+    folder_names: dict[Path, list[str]] = {}
+
+    def cached_folders(lib_root: Path) -> list[str]:
+        if lib_root not in folder_names:
+            names: list[str] = []
+            try:
+                with os.scandir(lib_root) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                names.append(entry.name)
+                        except OSError:
+                            continue
+            except OSError:
+                names = []
+            folder_names[lib_root] = names
+        return folder_names[lib_root]
+
     try:
         for row in state.all_albums():
             album_id = row['id']
@@ -496,13 +518,9 @@ def _backfill_merge_table(root: Path, state) -> int:
                 # Fallback: any "全N集" folder whose name starts with the title.
                 # glob would treat [huangguo-...] as a character class, and the
                 # title itself may contain brackets, so match names by hand.
-                try:
-                    folders = [d for d in lib_root.iterdir()
-                               if d.is_dir()
-                               and d.name.startswith(f'{sanitize_filename(title)} (全')
-                               and MOVIE_FOLDER.match(d.name)]
-                except OSError:
-                    folders = []
+                prefix = f'{sanitize_filename(title)} (全'
+                folders = [lib_root / folder for folder in cached_folders(lib_root)
+                           if folder.startswith(prefix) and MOVIE_FOLDER.match(folder)]
                 for folder in folders:
                     cand = folder / f'{folder.name}.mp4'
                     if cand.is_file():
@@ -695,6 +713,18 @@ def audit_merged(root: Path, state, *, limit: int | None = None) -> dict:
     return report
 
 
+def _contains_mp4(directory: Path) -> bool:
+    """True when the tree still has an .mp4 file (os.walk avoids per-file stats)."""
+    try:
+        for _root, _dirs, files in os.walk(directory):
+            for filename in files:
+                if filename.lower().endswith('.mp4'):
+                    return True
+    except OSError:
+        return True
+    return False
+
+
 def cleanup_merged(root: Path, state, *, dry_run: bool = False) -> dict:
     """Tidy up leftovers around already-merged shows.
 
@@ -717,7 +747,32 @@ def cleanup_merged(root: Path, state, *, dry_run: bool = False) -> dict:
         LOG.warning('cannot read merges: %s', exc)
         return result
 
-    for row in rows:
+    # Cache each library folder's entries once. Scanning the directory for
+    # every album (thousands of entries, a stat per entry) made cleanup take
+    # 10-20 seconds per show on a NAS.
+    dir_cache: dict[Path, list[tuple[Path, str]]] = {}
+
+    def cached_dirs(lib_dir: Path) -> list[tuple[Path, str]]:
+        if lib_dir not in dir_cache:
+            entries: list[tuple[Path, str]] = []
+            try:
+                with os.scandir(lib_dir) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                entries.append((Path(entry.path), entry.name))
+                        except OSError:
+                            continue
+            except OSError:
+                entries = []
+            dir_cache[lib_dir] = entries
+        return dir_cache[lib_dir]
+
+    LOG.info('cleanup merged: inspecting %d merge record(s)%s',
+             len(rows), ' (dry-run)' if dry_run else '')
+    for index, row in enumerate(rows, 1):
+        if index % 100 == 0:
+            LOG.info('cleanup merged: %d/%d', index, len(rows))
         movie = Path(row['path'])
         if not movie.is_file():
             continue
@@ -726,15 +781,13 @@ def cleanup_merged(root: Path, state, *, dry_run: bool = False) -> dict:
         if not title or not lib.is_dir():
             continue
         name = sanitize_filename(title)
+        entries = cached_dirs(lib)
         # Pick the folder with the highest episode count as the keeper: an
         # incremental merge always contains every earlier episode, so the
         # smaller folders are strict prefixes and safe to drop.
-        try:
-            all_folders = [d for d in lib.iterdir()
-                           if d.is_dir() and d.name.startswith(f'{name} (全')
-                           and MOVIE_FOLDER.match(d.name)]
-        except OSError:
-            all_folders = []
+        all_folders = [d for d, folder_name in entries
+                       if folder_name.startswith(f'{name} (全')
+                       and MOVIE_FOLDER.match(folder_name)]
         def _count(folder: Path) -> int:
             m = MOVIE_FOLDER.match(folder.name)
             return int(m.group('count')) if m else -1
@@ -749,6 +802,8 @@ def cleanup_merged(root: Path, state, *, dry_run: bool = False) -> dict:
                     if dry_run:
                         LOG.info('[dry-run] would remove duplicate movie folder %s',
                                  folder)
+                        continue
+                    if not folder.exists():
                         continue
                     try:
                         shutil.rmtree(folder)
@@ -782,19 +837,13 @@ def cleanup_merged(root: Path, state, *, dry_run: bool = False) -> dict:
         movie_poster = movie.parent / f'{movie.stem}-poster.jpg'
         # NOTE: glob treats [huangguo-*] as a character class, so match the
         # show folder names with the ALBUM_PATTERN regex instead.
-        try:
-            candidates = [d for d in lib.iterdir()
-                          if d.is_dir() and d.name.startswith(f'{name} [huangguo-')
-                          and ALBUM_PATTERN.match(d.name)]
-        except OSError:
-            candidates = []
+        candidates = [d for d, folder_name in entries
+                      if folder_name.startswith(f'{name} [huangguo-')
+                      and ALBUM_PATTERN.match(folder_name)]
         for show_dir in candidates:
             if not show_dir.is_dir():
                 continue
-            try:
-                has_video = any(show_dir.rglob('*.mp4'))
-            except OSError:
-                has_video = True
+            has_video = _contains_mp4(show_dir)
             if has_video:
                 result['skipped'] += 1
                 continue
