@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from fractions import Fraction
 from urllib.parse import urljoin, urlsplit
 from urllib.request import Request, urlopen
 import json
@@ -160,8 +161,19 @@ def download_hls(url: str, destination: Path, referer: str, minimum_duration: fl
         keys: dict[str, bytes] = {}
         workdir = Path(tempfile.mkdtemp(prefix='hls-'))
         try:
+            # MPEG-TS segments from one HLS stream share a continuous timeline.
+            # Joining the decrypted segment bytes into a single transport stream
+            # lets ffmpeg remux once with the original timestamps. Feeding the
+            # segments to the concat *demuxer* instead re-times every file to
+            # its own start time, which inserts a pause (~0.02-0.1s, the
+            # audio/video lead at the segment cut) at every boundary: a 3 minute
+            # episode grew by ~2s and froze every ~8s. Non-TS segments keep the
+            # old per-file concat path.
+            joined: Path | None = workdir / 'joined.ts'
             listing = workdir / 'concat.txt'
-            with listing.open('w') as fh:
+            joined_fh = None
+            listing_fh = None
+            try:
                 for index, segment in enumerate(segments):
                     if deadline is not None and time.monotonic() >= deadline:
                         raise TimeoutError(f'HLS download exceeded {timeout}s')
@@ -189,17 +201,40 @@ def download_hls(url: str, destination: Path, referer: str, minimum_duration: fl
                                 time.sleep(2 * attempt)
                     else:
                         raise RuntimeError(f'segment {index + 1}/{len(segments)} failed after {_SEGMENT_ATTEMPTS} attempts: {last_error}')
-                    seg_path = workdir / f'{index:05d}.ts'
-                    seg_path.write_bytes(data)
-                    fh.write(f"file '{seg_path}'\n")
+                    if index == 0:
+                        # Only true transport streams can be byte-joined: a
+                        # TS packet starts with sync byte 0x47 every 188 bytes.
+                        is_ts = (len(data) >= 188 and data[0] == 0x47
+                                 and (len(data) == 188 or data[188] == 0x47))
+                        if not is_ts:
+                            joined = None
+                        else:
+                            joined_fh = joined.open('wb')
+                    if joined_fh is not None:
+                        joined_fh.write(data)
+                    else:
+                        seg_path = workdir / f'{index:05d}.ts'
+                        seg_path.write_bytes(data)
+                        if listing_fh is None:
+                            listing_fh = listing.open('w')
+                        listing_fh.write(f"file '{seg_path}'\n")
                     if (index + 1) % 10 == 0 or (index + 1) == len(segments):
                         LOG.info('downloaded segments %d/%d', index + 1, len(segments))
+            finally:
+                if joined_fh is not None:
+                    joined_fh.close()
+                if listing_fh is not None:
+                    listing_fh.close()
             LOG.info('merging %d segments with ffmpeg...', len(segments))
+            if joined is not None:
+                input_args = ['-i', str(joined)]
+            else:
+                input_args = ['-f', 'concat', '-safe', '0', '-i', str(listing)]
             base_cmd = [
                 'ffmpeg', '-hide_banner', '-loglevel', 'warning', '-y',
                 '-analyzeduration', '100M', '-probesize', '100M',
                 '-fflags', '+igndts+genpts',
-                '-f', 'concat', '-safe', '0', '-i', str(listing),
+                *input_args,
                 '-avoid_negative_ts', 'make_zero',
                 '-map', '0',
             ]
@@ -234,29 +269,81 @@ def download_hls(url: str, destination: Path, referer: str, minimum_duration: fl
 
 
 def _stream_signature(path: Path) -> dict:
-    """The parameters the concat demuxer cannot convert when stream-copying."""
+    """Every stream parameter that must match for the concat demuxer to copy.
+
+    The concat demuxer does not rescale timestamps between files: it requires
+    identical codecs, frame rates and timebases. A show whose episodes were
+    encoded at different times can mix 24fps and 30fps, different timebases,
+    profiles or pixel formats; copying those directly corrupts the timeline
+    (the picture shrinks by the ratio of the frame rates and audio drifts
+    seconds out of sync) while ffmpeg still exits 0.
+    """
     try:
         result = subprocess.run([
             'ffprobe', '-v', 'error', '-show_entries',
-            'stream=codec_type,codec_name,width,height,pix_fmt,sample_rate,channels',
+            'stream=codec_type,codec_name,profile,width,height,pix_fmt,'
+            'sample_rate,channels,channel_layout,r_frame_rate,time_base',
             '-of', 'json', str(path)
         ], check=True, capture_output=True, text=True)
         payload = json.loads(result.stdout)
     except Exception as exc:
         LOG.debug('cannot probe %s: %s', path, exc)
-        return {'audio': None, 'video': None}
+        return {'audio': None, 'video': None, 'error': True}
     audio = video = None
     for stream in payload.get('streams') or []:
         kind = stream.get('codec_type')
         if kind == 'audio' and audio is None:
-            audio = (stream.get('codec_name'),
+            audio = (stream.get('codec_name'), stream.get('profile'),
                      str(stream.get('sample_rate') or ''),
-                     str(stream.get('channels') or ''))
+                     str(stream.get('channels') or ''),
+                     str(stream.get('channel_layout') or ''),
+                     str(stream.get('time_base') or ''))
         elif kind == 'video' and video is None:
-            video = (stream.get('codec_name'),
+            video = (stream.get('codec_name'), stream.get('profile'),
+                     str(stream.get('pix_fmt') or ''),
                      str(stream.get('width') or ''),
-                     str(stream.get('height') or ''))
-    return {'audio': audio, 'video': video}
+                     str(stream.get('height') or ''),
+                     str(stream.get('r_frame_rate') or ''),
+                     str(stream.get('time_base') or ''))
+    return {'audio': audio, 'video': video, 'error': False}
+
+
+def _stream_durations(path: Path) -> tuple[float, float, float]:
+    """(video stream duration, audio stream duration, format duration)."""
+    try:
+        result = subprocess.run([
+            'ffprobe', '-v', 'error', '-show_entries',
+            'format=duration:stream=codec_type,duration',
+            '-of', 'json', str(path)
+        ], check=True, capture_output=True, text=True)
+        payload = json.loads(result.stdout)
+    except Exception:
+        return 0.0, 0.0, 0.0
+    video = audio = 0.0
+    for stream in payload.get('streams') or []:
+        try:
+            value = float(stream.get('duration') or 0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if stream.get('codec_type') == 'video' and not video:
+            video = value
+        elif stream.get('codec_type') == 'audio' and not audio:
+            audio = value
+    try:
+        total = float((payload.get('format') or {}).get('duration') or 0)
+    except (TypeError, ValueError):
+        total = 0.0
+    return video, audio, total
+
+
+def _parse_fps(text) -> Fraction | None:
+    try:
+        value = Fraction(str(text))
+    except (ValueError, ZeroDivisionError):
+        return None
+    if 0 < value <= 240:
+        return value
+    return None
 
 
 def _duration_of(path: Path) -> float:
@@ -284,19 +371,23 @@ def merge_videos(sources: list[Path], destination: Path,
     """Concatenate several videos into one file, keeping A/V in sync.
 
     Stream copy is only safe when every source truly shares the same audio and
-    video parameters. A show whose episodes were uploaded at different times can
-    mix 48kHz and 44.1kHz audio; the concat demuxer then mis-times the audio,
-    each such episode shrinks by about 8% and the picture drifts further out of
-    sync, while ffmpeg still exits 0 and only prints "Non-monotonous DTS". The
-    old failure-driven fallback therefore never ran and the broken file was kept.
+    video parameters, frame rate and timebase. A show whose episodes were
+    uploaded at different times can mix 48kHz and 44.1kHz audio, 24fps and
+    30fps video, different resolutions or timebases; the concat demuxer then
+    mis-times the streams, audio or video shrink by several percent and the
+    picture drifts seconds out of sync, while ffmpeg still exits 0 and only
+    prints "Non-monotonous DTS". The old failure-driven fallback therefore
+    never ran and the broken file was kept.
 
-    Mismatched sources are normalised one at a time first (video copied, audio
-    re-encoded to the first episode's rate/layout), and only then concatenated.
-    Normalising per file is what keeps the timeline correct: passing mixed audio
-    straight to the concat demuxer corrupts it even with -c:a on the output.
+    Mismatched sources are normalised one at a time first (to one audio
+    rate/layout, one resolution and one frame rate/timebase), and only then
+    concatenated. Normalising per file is what keeps the timeline correct:
+    passing mixed parameters straight to the concat demuxer corrupts it even
+    with transcoding options on the output.
 
-    Every plan that uses stream copy is verified afterwards against the summed
-    input duration, because timestamp corruption does not raise an error.
+    Every plan is verified afterwards against the summed per-stream durations
+    of the inputs, because timestamp corruption does not raise an error and the
+    container duration alone can be masked by the other stream.
     """
     if not sources:
         raise ValueError('merge needs at least one source')
@@ -313,34 +404,70 @@ def merge_videos(sources: list[Path], destination: Path,
     partial = workdir / 'partial.mp4'
 
     signatures = [_stream_signature(src) for src in sources]
+    probe_failed = any(x.get('error') for x in signatures)
     audio_sig = next((x['audio'] for x in signatures if x['audio']), None)
     video_sig = next((x['video'] for x in signatures if x['video']), None)
-    audio_ok = all(x['audio'] in (None, audio_sig) for x in signatures)
-    video_ok = all(x['video'] in (None, video_sig) for x in signatures)
+    # The trailing time_base is a container property: if only that differs the
+    # video stream itself can be copied and re-wrapped into one shared
+    # timescale instead of being re-encoded.
+    audio_content_sig = audio_sig[:-1] if audio_sig else None
+    video_content_sig = video_sig[:-1] if video_sig else None
+    audio_content_ok = (not probe_failed) and all(
+        (x['audio'][:-1] if x['audio'] else None) in (None, audio_content_sig)
+        for x in signatures)
+    video_content_ok = (not probe_failed) and all(
+        (x['video'][:-1] if x['video'] else None) in (None, video_content_sig)
+        for x in signatures)
+    audio_ok = (not probe_failed) and all(
+        x['audio'] in (None, audio_sig) for x in signatures)
+    video_ok = (not probe_failed) and all(
+        x['video'] in (None, video_sig) for x in signatures)
+    audio_reencode = not audio_content_ok
+    video_reencode = not video_content_ok
+    target_fps = _parse_fps(video_content_sig[5]) if video_content_sig else None
+    if target_fps is None:
+        target_fps = Fraction(30, 1)
     if not audio_ok:
-        LOG.warning('merge: 音频参数不一致（首集 %s），先逐集归一化再拼接，'
-                    '否则音画会逐渐错位', audio_sig)
+        if audio_reencode:
+            LOG.warning('merge: 音频参数不一致（首集 %s），先逐集归一化再拼接，'
+                        '否则音画会逐渐错位', audio_sig)
+        else:
+            LOG.warning('merge: 音频时间基不一致（首集 %s），归一化容器时间轴后再拼接',
+                        audio_sig)
     if not video_ok:
-        LOG.warning('merge: 视频参数不一致（首集 %s），需要重编码视频', video_sig)
+        if video_reencode:
+            LOG.warning('merge: 视频参数不一致（首集 %s），需要重编码视频', video_sig)
+        else:
+            LOG.warning('merge: 视频时间基不一致（首集 %s），统一时间轴后再拼接', video_sig)
 
     def audio_args() -> list[str]:
         args = ['-c:a', 'aac', '-b:a', '192k']
         if audio_sig:
-            rate, channels = audio_sig[1], audio_sig[2]
-            if rate.isdigit():
-                args += ['-ar', rate]
-            if channels.isdigit():
-                args += ['-ac', channels]
+            rate, channels = audio_sig[2], audio_sig[3]
+            if str(rate).isdigit():
+                args += ['-ar', str(rate)]
+            if str(channels).isdigit():
+                args += ['-ac', str(channels)]
         return args
 
-    def video_args() -> list[str]:
+    def video_args(fps: Fraction | None = None) -> list[str]:
         args = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
                 '-pix_fmt', 'yuv420p']
-        if video_sig and video_sig[1].isdigit() and video_sig[2].isdigit():
-            args += ['-vf', f'scale={video_sig[1]}:{video_sig[2]},setsar=1']
+        if (video_content_sig and str(video_content_sig[3]).isdigit()
+                and str(video_content_sig[4]).isdigit()):
+            args += ['-vf', f'scale={video_content_sig[3]}:{video_content_sig[4]},setsar=1']
+        if fps is not None:
+            args += ['-r', f'{fps.numerator}/{fps.denominator}']
         return args
 
-    expected = sum(_duration_of(src) for src in sources)
+    source_durations = [_stream_durations(src) for src in sources]
+    expected = sum(x[2] for x in source_durations)
+    expected_video = sum(x[0] for x in source_durations)
+    if any(x[0] <= 0 for x in source_durations):
+        expected_video = 0.0
+    expected_audio = sum(x[1] for x in source_durations)
+    if any(x[1] <= 0 for x in source_durations):
+        expected_audio = 0.0
     tolerance = max(2.0, expected * 0.01)
     tail = ['-movflags', '+faststart', '-f', 'mp4', str(partial)]
 
@@ -353,12 +480,19 @@ def merge_videos(sources: list[Path], destination: Path,
             # progress: otherwise the merge looks hung for half an hour.
             if index == 1 or index % 5 == 0 or index == total:
                 LOG.info('归一化 %d/%d 集（统一音频%s）', index, total,
-                         '与分辨率' if not video_ok else '')
+                         '与分辨率、帧率' if video_reencode else '与时间轴')
             norm = workdir / f'norm-{index:03d}.mp4'
             cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'warning', '-y',
                    '-i', str(src), '-map', '0:v:0', '-map', '0:a:0?']
-            cmd += ['-c:v', 'copy'] if video_ok else video_args()
-            cmd += audio_args()
+            if video_reencode:
+                cmd += video_args(target_fps)
+            else:
+                cmd += ['-c:v', 'copy']
+            # One shared video timescale: the concat demuxer cannot join files
+            # whose streams use different timebases (the timestamps get
+            # reinterpreted, collapsing or stretching the picture).
+            cmd += ['-video_track_timescale', '90000']
+            cmd += audio_args() if audio_reencode else ['-c:a', 'copy']
             cmd += ['-fflags', '+genpts', '-avoid_negative_ts', 'make_zero',
                     '-movflags', '+faststart', '-f', 'mp4', str(norm)]
             subprocess.run(cmd, check=True, capture_output=True, text=True,
@@ -382,17 +516,14 @@ def merge_videos(sources: list[Path], destination: Path,
             return False
         return _validate(result.stderr or '')
 
-    def run_encode_fallback(label: str) -> bool:
-        listing = workdir / 'list-fallback.txt'
-        with listing.open('w', encoding='utf-8') as fh:
-            for src in sources:
-                escaped = str(src.resolve()).replace("'", "'\\''")
-                fh.write(f"file '{escaped}'\n")
+    def run_encode_fallback(label: str, inputs: list[Path]) -> bool:
+        listing = _concat_listing(inputs, workdir / 'list-fallback.txt')
         partial.unlink(missing_ok=True)
         cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'warning', '-y',
                '-analyzeduration', '100M', '-probesize', '100M',
                '-f', 'concat', '-safe', '0', '-i', str(listing), '-map', '0',
-               *video_args(), *audio_args()] + tail
+               *video_args(target_fps), *audio_args(),
+               '-video_track_timescale', '90000'] + tail
         try:
             result = subprocess.run(cmd, check=True, capture_output=True,
                                     text=True, timeout=timeout)
@@ -417,6 +548,27 @@ def merge_videos(sources: list[Path], destination: Path,
             LOG.warning('合并结果时长 %.1fs 与预期 %.1fs 不符，判定失败重试',
                         actual, expected)
             return False
+        # A mis-timed stream can hide behind the other stream's duration: when
+        # video collapses to 16s but audio still runs 20s the container says
+        # 20s. Check both streams against the sum of the source streams.
+        actual_video, actual_audio, _ = _stream_durations(partial)
+        slack = max(1.0, 0.05 * len(sources))
+        if expected_video > 0:
+            if actual_video <= 0:
+                LOG.warning('合并结果缺少视频流，判定失败重试')
+                return False
+            if abs(actual_video - expected_video) > max(slack, expected_video * 0.002):
+                LOG.warning('合并结果视频时长 %.1fs 与分集合计 %.1fs 不符，判定失败重试',
+                            actual_video, expected_video)
+                return False
+        if expected_audio > 0:
+            if actual_audio <= 0:
+                LOG.warning('合并结果缺少音频流，判定失败重试')
+                return False
+            if abs(actual_audio - expected_audio) > max(slack, expected_audio * 0.002):
+                LOG.warning('合并结果音频时长 %.1fs 与分集合计 %.1fs 不符，判定失败重试',
+                            actual_audio, expected_audio)
+                return False
         return True
 
     try:
@@ -425,6 +577,7 @@ def merge_videos(sources: list[Path], destination: Path,
             done = run_plan('copy', sources)
             if not done:
                 LOG.info('merge: 直接拼接失败，改为逐集归一化后拼接')
+        normalized: list[Path] | None = None
         if not done:
             try:
                 normalized = normalize_sources()
@@ -434,7 +587,7 @@ def merge_videos(sources: list[Path], destination: Path,
             else:
                 done = run_plan('normalized', normalized)
         if not done:
-            done = run_encode_fallback('reencode')
+            done = run_encode_fallback('reencode', normalized or sources)
         if not done:
             raise RuntimeError('merge failed: every plan produced an unusable file')
 

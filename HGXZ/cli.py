@@ -376,7 +376,7 @@ class Archiver:
         _dir, _file = movie_target(album.title, episode_count, library)
         return _file
 
-    def merge_album(self, album, album_dir: Path, *, force: bool = False) -> dict | None:
+    def merge_album(self, album, album_dir: Path) -> dict | None:
         """Merge newly downloaded episodes into one movie file, incrementally.
 
         After a merge the per-episode files are deleted and every episode row
@@ -764,6 +764,21 @@ class Archiver:
             LOG.info('album=%s [%s] 已合并且无新增集, 跳过', album.id, album.title)
             return {'album_id': album.id, 'skipped': True,
                     'reason': 'already-merged', 'path': str(merged_file)}
+        if metadata_only and merged_file is not None and merged_file.is_file():
+            # A merged show must keep its movie layout; --metadata-only used to
+            # recreate <title> [huangguo-id]/Season 01 next to the movie. Refresh
+            # the movie NFO in place instead.
+            try:
+                info = probe_media(merged_file)
+                write_movie_nfo(merged_file.with_suffix('.nfo'), album,
+                                int(merged_row['merged_episodes'] or 0),
+                                info.get('duration', 0))
+            except Exception as exc:
+                LOG.warning('album=%s cannot refresh movie nfo: %s', album.id, exc)
+            return {'album': asdict(album), 'directory': str(album_dir),
+                    'episodes_done': 0, 'metadata_only': True,
+                    'skipped': True, 'reason': 'already-merged',
+                    'path': str(merged_file)}
 
         season_dir = album_dir / 'Season 01'
         if metadata_only or active_pending or merged_file is None:
@@ -876,7 +891,7 @@ class Archiver:
                         LOG.warning('album=%s merging with %d failed episode(s) '
                                     'omitted (declared count may exceed served)',
                                     album.id, failed_n)
-                    merge_result = self.merge_album(album, album_dir, force=force)
+                    merge_result = self.merge_album(album, album_dir)
             elif conf['enabled'] and not ready:
                 LOG.info('album=%s merge not ready: %d done, %d failed, %d pending',
                          album.id, done_n, failed_n, pending_n)
@@ -1197,8 +1212,12 @@ def main() -> int:
                 category = (archiver._resolve_category(row['category'])
                             or config['site']['categories'][0])
                 archiver.state.reset_album(album_id)
-                result = archiver.sync_album(album_id, category, force=True,
-                                             max_episodes=args.max_episodes)
+                try:
+                    result = archiver.sync_album(album_id, category, force=True,
+                                                 max_episodes=args.max_episodes)
+                except Exception as exc:
+                    print(f'  下载失败：{describe_error(exc)}；保留旧文件')
+                    continue
                 if result.get('skipped') or result.get('failed_episodes'):
                     # Nothing usable was downloaded: keep the old file and its
                     # records untouched instead of deleting the good copy.
@@ -1207,13 +1226,22 @@ def main() -> int:
                     else:
                         print('  同步被跳过（分类不匹配或无可下载内容），保留旧文件')
                     continue
+                merge_result = result.get('merge') or {}
+                if merge_result.get('merged') is False:
+                    print(f'  合并失败：{merge_result.get("error", "")}；保留旧文件')
+                    continue
                 fresh = archiver.state.merge_row(album_id)
                 new_path = Path(fresh['path']) if fresh and fresh['path'] else None
+                if new_path is None:
+                    # Episodes were re-downloaded but no movie was produced
+                    # (merge disabled or not ready): keep the old file until a
+                    # new merged movie actually exists.
+                    print('  未生成新的合并文件（合并是否已启用？），保留旧文件')
+                    continue
                 # Replacing the same name is done by the merge itself; a
                 # different name (episode count changed) leaves the old broken
                 # file behind, so drop it together with its sidecars.
-                if (old_path and old_path.is_file()
-                        and (new_path is None or old_path != new_path)):
+                if (old_path and old_path.is_file() and old_path != new_path):
                     for sidecar in (old_path,
                                     old_path.with_suffix('.nfo'),
                                     old_path.with_name(f'{old_path.stem}-poster.jpg')):
@@ -1228,7 +1256,7 @@ def main() -> int:
                         pass
                     print(f'  已删除旧的损坏文件 {old_path}')
                 fixed += 1
-                print(f'  完成 -> {new_path or "（未生成合并文件）"}')
+                print(f'  完成 -> {new_path}')
             print(f'重新下载完成：{fixed} 部')
         finally:
             archiver.state.close()

@@ -905,6 +905,311 @@ jobs:
           print('OK 混合参数合并后音画同步', audio, video)
           PY
 
+      - name: 验证混合帧率与时间基合并后音画仍然同步
+        run: |
+          docker exec -i hgxz-ci python - <<'PY'
+          import json, re, subprocess, pathlib
+          from HGXZ.download import merge_videos
+
+          lib = pathlib.Path('/tmp/avfps')
+          lib.mkdir(parents=True, exist_ok=True)
+
+          def ep(path, fps, rate, extra=()):
+              # 0-3s: 黑屏 + 1kHz 音；3-6s: 白屏 + 静音。音画标记都在 t=3。
+              subprocess.run([
+                  'ffmpeg','-hide_banner','-loglevel','error','-y',
+                  '-f','lavfi','-i',f'color=c=black:s=160x120:r={fps}:d=6',
+                  '-f','lavfi','-i',
+                  f'aevalsrc=if(lt(t\\,3)\\,0.5*sin(2*PI*1000*t)\\,0):s={rate}:c=stereo:d=6',
+                  '-vf',"drawbox=c=white:t=fill:enable='gte(t,3)'",
+                  '-c:v','libx264','-preset','ultrafast','-bf','0','-pix_fmt','yuv420p',
+                  '-g',str(fps), '-c:a','aac','-ar',str(rate),'-ac','2', *extra, str(path)],
+                  check=True)
+
+          # 同一部剧混了 30fps / 24fps 与 48kHz / 44.1kHz，且封装时间基不同。
+          # 旧代码只比编码/分辨率/采样率，会把 24fps 当 30fps 拼进同一流，
+          # 视频时间轴被压缩 3 秒多，音画整体错位。
+          ep(lib/'ep1.mp4', 30, 48000, ('-video_track_timescale', '90000'))
+          ep(lib/'ep2.mp4', 24, 48000)
+          ep(lib/'ep3.mp4', 30, 44100)
+          ep(lib/'ep4.mp4', 24, 44100)
+
+          out = lib/'merged.mp4'
+          merge_videos([lib/f'ep{i}.mp4' for i in (1, 2, 3, 4)], out)
+          assert out.is_file(), '未生成合并文件'
+
+          def markers(args, pattern):
+              r = subprocess.run(['ffmpeg','-hide_banner','-nostats','-i',str(out)]
+                                 + args + ['-f','null','-'],
+                                 capture_output=True, text=True)
+              return [float(x) for x in re.findall(pattern,
+                                                   (r.stderr or '') + (r.stdout or ''))]
+
+          audio = markers(['-af','silencedetect=n=-40dB:d=0.4'], r'silence_start: ([0-9.]+)')
+          video = markers(['-vf','blackdetect=d=0.1:pix_th=0.1'], r'black_end:([0-9.]+)')
+          assert len(audio) >= 4 and len(video) >= 4, (audio, video)
+          for a, v in list(zip(audio, video))[:4]:
+              assert abs(a - v) < 0.25, f'音画不同步: 音频 {a} vs 视频 {v}'
+
+          data = json.loads(subprocess.run(
+              ['ffprobe','-v','error','-show_entries',
+               'format=duration:stream=codec_type,duration,r_frame_rate,avg_frame_rate,time_base',
+               '-of','json',str(out)], capture_output=True, text=True).stdout)
+          total = float(data['format']['duration'])
+          assert 23.5 < total < 24.5, total
+          streams = {s['codec_type']: s for s in data['streams']}
+          for kind in ('video', 'audio'):
+              got = float(streams[kind]['duration'])
+              assert abs(got - 24.0) < 0.6, (kind, got)
+          assert streams['video']['time_base'] == '1/90000', streams['video']
+          print('OK 混合帧率/时间基合并后音画同步', audio[:4], video[:4])
+          PY
+
+      - name: 验证 HLS 分片按原始时间戳拼接（不在分片边界插入停顿）
+        run: |
+          docker exec -i hgxz-ci python - <<'PY'
+          import json, subprocess, pathlib
+          from HGXZ import download as D
+
+          lib = pathlib.Path('/tmp/hlsjoin')
+          lib.mkdir(parents=True, exist_ok=True)
+          src = lib/'src.ts'
+          subprocess.run([
+              'ffmpeg','-hide_banner','-loglevel','error','-y',
+              '-f','lavfi','-i','testsrc=size=160x120:rate=25:duration=6',
+              '-f','lavfi','-i','sine=frequency=400:sample_rate=44100:duration=6',
+              '-c:v','libx264','-preset','ultrafast','-bf','0','-g','25',
+              '-keyint_min','25','-sc_threshold','0','-pix_fmt','yuv420p',
+              '-c:a','aac','-muxdelay','0','-muxpreload','0',
+              '-f','mpegts',str(src)], check=True)
+          data = src.read_bytes()
+          packets = [data[i:i+188] for i in range(0, len(data), 188)]
+          assert all(p and p[0] == 0x47 for p in packets)
+
+          def pid_of(p):
+              return ((p[1] & 0x1F) << 8) | p[2]
+
+          def payload_of(p):
+              if not (p[3] & 0x10):
+                  return b''
+              off = 4
+              if p[3] & 0x20:
+                  off += 1 + p[4]
+              return p[off:]
+
+          def section_of(p):
+              pl = payload_of(p)
+              return pl[1 + pl[0]:] if pl else b''
+
+          pat, pmt_pkts, pmt_pid, streams = [], [], None, {}
+          for p in packets:
+              if pid_of(p) == 0 and (p[1] & 0x40):
+                  pat.append(p)
+                  sec = section_of(p)
+                  pos, end = 8, 3 + (((sec[1] & 0x0F) << 8) | sec[2]) - 4
+                  while pos + 4 <= end:
+                      if (sec[pos] << 8) | sec[pos+1]:
+                          pmt_pid = ((sec[pos+2] & 0x1F) << 8) | sec[pos+3]
+                          break
+                      pos += 4
+          for p in packets:
+              if pid_of(p) != pmt_pid:
+                  continue
+              pmt_pkts.append(p)
+              if (p[1] & 0x40) and not streams:
+                  sec = section_of(p)
+                  pos = 12 + (((sec[10] & 0x0F) << 8) | sec[11])
+                  end = 3 + (((sec[1] & 0x0F) << 8) | sec[2]) - 4
+                  while pos + 5 <= end:
+                      streams[((sec[pos+1] & 0x1F) << 8) | sec[pos+2]] = sec[pos]
+                      pos += 5 + (((sec[pos+3] & 0x0F) << 8) | sec[pos+4])
+          vpid = next(pid for pid, t in streams.items() if t == 0x1b)
+          apid = next(pid for pid, t in streams.items() if t == 0x0f)
+
+          def pes_units(pid):
+              out, cur = [], None
+              for p in packets:
+                  if pid_of(p) != pid:
+                      continue
+                  if p[1] & 0x40:
+                      pl = payload_of(p)
+                      if pl[:3] == b'\x00\x00\x01' and (pl[7] & 0x80):
+                          b = pl[9:14]
+                          pts = (((b[0] >> 1) & 0x07) << 30) | (b[1] << 22) | \
+                                ((b[2] >> 1) << 15) | (b[3] << 7) | (b[4] >> 1)
+                          cur = (pts / 90000.0, [p])
+                          out.append(cur)
+                          continue
+                  if cur is not None:
+                      cur[1].append(p)
+              return out
+
+          vunits, aunits = pes_units(vpid), pes_units(apid)
+          v0, a0 = vunits[0][0], aunits[0][0]
+          # 模拟站点打包：视频整秒切分，下一分集的音频提前 0.09s 预卷
+          cuts, lead = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0], 0.09
+          segs = []
+          for i, cut in enumerate(cuts):
+              v_hi = v0 + cuts[i+1] if i + 1 < len(cuts) else 1e9
+              a_lo = a0 if i == 0 else v0 + cut - lead
+              a_hi = v0 + cuts[i+1] - lead if i + 1 < len(cuts) else 1e9
+              chosen = [u for u in vunits if v0 + cut <= u[0] < v_hi]
+              chosen += [u for u in aunits if a_lo <= u[0] < a_hi]
+              chosen.sort(key=lambda u: u[0])
+              blob = b''.join(pat[:1] + pmt_pkts[:1])
+              blob += b''.join(pkt for _, pkts in chosen for pkt in pkts)
+              segs.append(blob)
+
+          playlist = '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-TARGETDURATION:2\n'
+          for i in range(len(segs)):
+              playlist += f'#EXTINF:1.0,\ns{i}.ts\n'
+          playlist += '#EXT-X-ENDLIST\n'
+          blobs = {f'https://cdn.example/s{i}.ts': b for i, b in enumerate(segs)}
+          orig_resolve, orig_fetch = D._resolve_media_playlist, D._fetch
+          D._resolve_media_playlist = lambda url, ref, t, headers=None: (
+              'https://cdn.example/playlist.m3u8', playlist)
+          D._fetch = lambda url, ref, t, extra=None: blobs[url]
+          try:
+              out = lib/'episode.mp4'
+              D.download_hls('https://cdn.example/playlist.m3u8', out,
+                             'https://example.com/', minimum_duration=2.0, timeout=120)
+          finally:
+              D._resolve_media_playlist, D._fetch = orig_resolve, orig_fetch
+
+          info = json.loads(subprocess.run(
+              ['ffprobe','-v','error','-show_entries',
+               'format=duration:stream=codec_type,duration,avg_frame_rate',
+               '-of','json',str(out)], capture_output=True, text=True).stdout)
+          total = float(info['format']['duration'])
+          streams = {s['codec_type']: s for s in info['streams']}
+          video_dur = float(streams['video']['duration'])
+          # 旧实现用 concat 解复用器逐片重定时：6 个分片会多出约 0.37 秒停顿，
+          # 视频变成 6.37 秒、帧率掉到 23.5。
+          assert abs(video_dur - 6.0) < 0.05, f'分片边界被插入了停顿: 视频 {video_dur:.3f}s'
+          assert total < 6.15, f'总时长被拉长: {total:.3f}s'
+          num, _, den = streams['video']['avg_frame_rate'].partition('/')
+          fps = float(num) / float(den or 1)
+          assert abs(fps - 25.0) < 0.2, f'帧率异常: {fps}'
+          print('OK HLS 分片按原始时间戳拼接', total, video_dur, fps)
+          PY
+
+      - name: 验证缺口分集不会被 merge-existing 删除或误记为已合并
+        run: |
+          docker exec -i hgxz-ci python - <<'PY'
+          import json, shutil, subprocess, pathlib
+          from HGXZ.download import merge_videos
+          from HGXZ.merge_existing import merge_library, _migrate_legacy_flat_movies
+          from HGXZ.state import StateDB
+
+          root = pathlib.Path('/tmp/hole')
+          shutil.rmtree(root, ignore_errors=True)
+          lib = root/'短剧'
+          lib.mkdir(parents=True)
+
+          def clip(path):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              subprocess.run([
+                  'ffmpeg','-hide_banner','-loglevel','error','-y',
+                  '-f','lavfi','-i','testsrc=size=160x120:rate=25:duration=2',
+                  '-f','lavfi','-i','sine=frequency=400:duration=2',
+                  '-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p',
+                  '-c:a','aac','-shortest',str(path)], check=True)
+
+          album_dir = lib/'缺口剧 [huangguo-10]'
+          sd = album_dir/'Season 01'
+          sd.mkdir(parents=True)
+          movie = lib/'缺口剧 (全3集)'/'缺口剧 (全3集).mp4'
+          movie.parent.mkdir(parents=True)
+          clip(sd/'缺口剧.S01E01.mp4')
+          clip(sd/'缺口剧.S01E03.mp4')
+          merge_videos([sd/'缺口剧.S01E01.mp4', sd/'缺口剧.S01E03.mp4'], movie)
+          # 第 2 集当时失败被省略；现在重新下到了分集目录里
+          shutil.rmtree(sd); sd.mkdir()
+          clip(sd/'缺口剧.S01E02.mp4')
+          (album_dir/'tvshow.nfo').write_text('<tvshow><title>缺口剧</title></tvshow>', encoding='utf-8')
+
+          st = StateDB(root/'s.sqlite3')
+          st.upsert_album(10, 'AI成人短剧', '缺口剧', 3, True, str(album_dir))
+          st.mark_merge(10, str(movie), 3, movie.stat().st_size, covered_episodes=[1, 3])
+          st.mark_episode(10, 1, str(movie), 'done', 100)
+          st.mark_episode(10, 2, str(sd/'缺口剧.S01E02.mp4'), 'done', 100)
+          st.mark_episode(10, 3, str(movie), 'done', 100)
+
+          merge_library(lib, delete_episodes=True, state=st)
+          assert (sd/'缺口剧.S01E02.mp4').is_file(), '缺口分集被误删'
+          assert st.merged_covered(10) == {1, 3}, st.merged_covered(10)
+          assert st.episode_row(10, 2)['path'] == str(sd/'缺口剧.S01E02.mp4')
+
+          # 再来第 4 集：增量追加进电影，同时第 2 集缺口文件仍保留
+          clip(sd/'缺口剧.S01E04.mp4')
+          merge_library(lib, delete_episodes=True, state=st)
+          new_movie = lib/'缺口剧 (全4集)'/'缺口剧 (全4集).mp4'
+          assert new_movie.is_file(), '增量合并失败'
+          assert (sd/'缺口剧.S01E02.mp4').is_file(), '增量合并时缺口分集被误删'
+          assert not (sd/'缺口剧.S01E04.mp4').exists(), '第 4 集应已并入并删除'
+          assert st.merged_covered(10) == {1, 3, 4}, st.merged_covered(10)
+          assert json.loads(st.merge_row(10)['covered_episodes']) == [1, 3, 4]
+
+          # 以分类目录本身作为根再次迁移时，已折叠的电影不能被再套一层目录
+          _migrate_legacy_flat_movies(lib)
+          assert new_movie.is_file(), '已合并电影被错误嵌套'
+          print('OK 缺口分集在 merge-existing 中保留且账本准确')
+          st.close()
+          PY
+
+      - name: 验证 redownload 合并失败或未生成新文件时保留旧电影
+        run: |
+          docker exec -i hgxz-ci python - <<'PY'
+          import json, os, pathlib, sys
+          from HGXZ import cli
+          from HGXZ.state import StateDB
+
+          root = pathlib.Path('/tmp/redl')
+          old_dir = root/'短剧'/'修复剧 (全2集)'
+          old_dir.mkdir(parents=True, exist_ok=True)
+          old = old_dir/'修复剧 (全2集).mp4'
+          old.write_bytes(b'old-movie')
+          cfg = {
+              'site': {'base_url': 'http://127.0.0.1:1',
+                       'categories': [{'name': 'AI成人短剧', 'path': '/x/', 'library': 'AI成人短剧'}]},
+              'download': {'root': str(root/'media'), 'minimum_duration': 1},
+              'state': {'database': str(root/'s.sqlite3')},
+              'log': {'directory': ''},
+              'merge': {'enabled': True},
+          }
+          cfg_path = root/'config.json'
+          cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding='utf-8')
+          for key in list(os.environ):
+              if key.startswith('HGXZ_') or key in ('MEDIA_ROOT', 'DOWNLOAD_ROOT'):
+                  del os.environ[key]
+
+          def seed():
+              st = StateDB(root/'s.sqlite3')
+              st.upsert_album(1, 'AI成人短剧', '修复剧', 2, True,
+                              str(root/'media'/'AI成人短剧'/'修复剧 [huangguo-1]'))
+              st.mark_merge(1, str(old), 2, 9, covered_episodes=[1, 2])
+              st.close()
+
+          def run_redownload(fake):
+              original = cli.Archiver.sync_album
+              cli.Archiver.sync_album = fake
+              try:
+                  sys.argv = ['HGXZ', '--config', str(cfg_path), '--redownload', '1']
+                  cli.main()
+              finally:
+                  cli.Archiver.sync_album = original
+
+          seed()
+          run_redownload(lambda self, album_id, category, **kw:
+                         {'merge': {'merged': False, 'error': 'boom'}, 'episodes_done': 1})
+          assert old.is_file(), '合并失败时旧电影被删除'
+
+          seed()
+          run_redownload(lambda self, album_id, category, **kw: {'episodes_done': 1})
+          assert old.is_file(), '未生成新电影时旧电影被删除'
+          print('OK redownload 失败时保留旧电影')
+          PY
+
       - name: 验证 reset_album 清记录保留专辑
         run: |
           docker exec -i hgxz-ci python - <<'PY'

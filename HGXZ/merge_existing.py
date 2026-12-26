@@ -175,11 +175,24 @@ def merge_library(root: Path, *, delete_episodes: bool = True,
             result['details'].append({'dir': str(album_dir), 'status': 'already-merged'})
             LOG.info('skip %s: %s already exists', album_dir.name, target.name)
             prev = state.merged_covered(album_id) if (state is not None and album_id) else set()
-            covered_set = (prev if prev else set(plan['covered'])) | \
-                          {e.number for e in plan['leftovers']}
+            base_covered = set(prev) if prev else set(plan['covered'])
+            # A loose episode number that the ledger does not place inside the
+            # movie is not a duplicate: it is an episode that was omitted from
+            # an earlier merge (e.g. it had failed back then) and succeeded
+            # later. It cannot be appended in episode order, so keep its file
+            # instead of deleting it and claiming the movie contains it.
+            in_movie = [e for e in plan['leftovers'] if e.number in base_covered]
+            holes = [e for e in plan['leftovers'] if e.number not in base_covered]
+            covered_set = base_covered | {e.number for e in in_movie}
+            if holes:
+                LOG.warning('%s: 第 %s 集不在已合并电影 %s 中，无法按集序追加，已保留分集文件；'
+                            '请执行 --redownload %s 重下重修',
+                            album_dir.name, [e.number for e in holes][:10],
+                            target.name, album_id or 'ID')
+                result['details'][-1]['holes'] = [e.number for e in holes]
             # The movie exists, but stale episode files may still be on disk
             # (e.g. re-downloaded after an older bug). Point the episode rows at
-            # the movie and, if asked, delete the leftovers so the next sync
+            # the movie and, if asked, delete the duplicates so the next sync
             # does not treat them as missing and fetch the show again.
             if state is not None and album_id and not dry_run:
                 try:
@@ -190,7 +203,7 @@ def merge_library(root: Path, *, delete_episodes: bool = True,
                     state.mark_merge(album_id, str(target), covered, movie_bytes,
                                      covered_episodes=sorted(covered_set) if covered_set else None)
                     share = movie_bytes // max(1, len(covered_set) or covered)
-                    for ep in plan['leftovers']:
+                    for ep in in_movie:
                         try:
                             state.mark_episode(album_id, ep.number, str(target),
                                                'done', share)
@@ -210,16 +223,17 @@ def merge_library(root: Path, *, delete_episodes: bool = True,
                 except OSError as exc:
                     LOG.warning('cannot move poster for %s: %s', album_dir.name, exc)
             if delete_episodes and not dry_run:
-                for episode in plan['leftovers']:
+                for episode in in_movie:
                     try:
                         episode.path.unlink()
                         episode.path.with_suffix('.nfo').unlink(missing_ok=True)
                     except OSError as exc:
                         LOG.warning('cannot delete %s: %s', episode.path, exc)
-                if plan['deferred']:
-                    LOG.warning('%s: 分集 %s 在电影集数之外且不连续，已保留',
+                kept = holes + plan['deferred']
+                if kept:
+                    LOG.warning('%s: 分集 %s 不在电影覆盖范围内或与集序不连续，已保留',
                                 album_dir.name,
-                                sorted(e.number for e in plan['deferred']))
+                                sorted(e.number for e in kept))
                 else:
                     _prune(album_dir)
             continue
@@ -235,12 +249,23 @@ def merge_library(root: Path, *, delete_episodes: bool = True,
         inputs: list[Path] = ([plan['prefix']] if plan['prefix'] is not None else []) + \
                              [e.path for e in plan['sources']]
         covered_set = set(plan['covered'])
+        base_covered = set(covered_set)
         if mode == 'incremental':
             # Prefer the exact set recorded in state: a movie built with an
             # omitted episode (hole) must not gain that episode in its ledger.
             prev = state.merged_covered(album_id) if (state is not None and album_id) else set()
             if prev:
+                base_covered = set(prev)
                 covered_set = prev | {e.number for e in plan['sources']}
+        # Leftover episode files whose numbers the movie does not cover are
+        # omitted episodes that were downloaded later (a hole). They cannot be
+        # inserted into an already ordered movie: keep them and never mark them
+        # as covered.
+        safe_leftovers = [e for e in plan['leftovers'] if e.number in base_covered]
+        hole_leftovers = [e for e in plan['leftovers'] if e.number not in base_covered]
+        if hole_leftovers:
+            LOG.warning('%s: 第 %s 集不在已合并电影中，无法按集序追加，已保留分集文件',
+                        album_dir.name, [e.number for e in hole_leftovers][:10])
         n_total = max(covered_set) if covered_set else plan['n']
         if n_total != plan['n']:
             from .core import movie_target
@@ -281,21 +306,25 @@ def merge_library(root: Path, *, delete_episodes: bool = True,
         result['merged'] += 1
 
         if delete_episodes:
-            for episode in plan['leftovers'] + plan['sources']:
+            for episode in safe_leftovers + plan['sources']:
                 try:
                     episode.path.unlink()
                     episode.path.with_suffix('.nfo').unlink(missing_ok=True)
                 except OSError as exc:
                     LOG.warning('cannot delete %s: %s', episode.path, exc)
-            if plan['deferred']:
-                LOG.warning('%s: 分集 %s 在合并集数之外且不连续，已保留',
+            kept = hole_leftovers + plan['deferred']
+            if kept:
+                LOG.warning('%s: 分集 %s 不在电影覆盖范围内或与集序不连续，已保留',
                             album_dir.name,
-                            sorted(e.number for e in plan['deferred']))
+                            sorted(e.number for e in kept))
             else:
                 _prune(album_dir)
 
-        result['details'].append({'dir': str(album_dir), 'status': 'merged',
-                                  'episodes': len(plan['sources']), 'target': str(target)})
+        detail = {'dir': str(album_dir), 'status': 'merged',
+                  'episodes': len(plan['sources']), 'target': str(target)}
+        if hole_leftovers:
+            detail['holes'] = [e.number for e in hole_leftovers]
+        result['details'].append(detail)
         LOG.info('merged %s (%d 集, %.1f MB)', target.name, n_total,
                  (info.get('size') or 0) / 1024 / 1024)
     return result
@@ -318,12 +347,14 @@ def _migrate_legacy_flat_movies(root: Path) -> int:
             match = pattern.match(child.name)
             if not match:
                 continue
-            # Relocate only files that sit directly in a library folder (a
-            # direct child of root, e.g. /media/AI成人短剧/剧名 (全N集).mp4),
-            # and only if they are not already inside a same-named show folder.
-            if child.parent.parent != root:
-                continue
-            if child.parent.name == match.group('name'):
+            # Relocate only files that sit directly in a library folder (e.g.
+            # /media/AI成人短剧/剧名 (全N集).mp4), and only if they are not
+            # already inside a same-named show folder. The folded file is
+            # <root>/剧名 (全N集)/剧名 (全N集).mp4, so its parent directory
+            # name equals the file stem -- comparing against the title alone
+            # missed that and re-nested already-folded movies whenever root
+            # itself was a library directory (--merge-existing /media/.../分类).
+            if child.parent.name == child.stem:
                 continue
             dest_dir = child.parent / child.stem
             if dest_dir == child.parent:
@@ -550,13 +581,14 @@ def prune_stale_movie_folders(lib_root: Path, title: str, keep_dir: Path,
     return removed
 
 
-def _keyframe_sizes(path: Path, limit: int | None = None) -> list[str]:
+def _keyframe_sizes(path: Path, limit: int | None = None) -> list[str] | None:
     """Distinct frame sizes seen among the video keyframes.
 
     A file merged with stream copy from episodes of different resolutions keeps
     one declared size in its header but carries frames of the other sizes; that
     mismatch is what breaks playback. Keyframes are enough to spot it and are
-    much cheaper to scan than decoding everything.
+    much cheaper to scan than decoding everything. Returns None when the video
+    cannot be decoded at all (itself a sign of a corrupted merge).
     """
     cmd = ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
            '-skip_frame', 'nokey', '-show_entries', 'frame=width,height',
@@ -566,7 +598,7 @@ def _keyframe_sizes(path: Path, limit: int | None = None) -> list[str]:
                                 text=True, timeout=600)
     except Exception as exc:
         LOG.debug('cannot scan %s: %s', path, exc)
-        return []
+        return None
     sizes = []
     for line in (result.stdout or '').splitlines():
         parts = [x for x in line.strip().split(',') if x.strip()]
@@ -577,6 +609,16 @@ def _keyframe_sizes(path: Path, limit: int | None = None) -> list[str]:
                 if limit and len(sizes) > limit:
                     break
     return sizes
+
+
+def _fps_value(text) -> float:
+    try:
+        num, _, den = str(text).partition('/')
+        denominator = float(den) if den else 1.0
+        value = float(num) / denominator if denominator else 0.0
+    except (TypeError, ValueError, ZeroDivisionError):
+        return 0.0
+    return value if value > 0 else 0.0
 
 
 def audit_merged(root: Path, state, *, limit: int | None = None) -> dict:
@@ -605,30 +647,42 @@ def audit_merged(root: Path, state, *, limit: int | None = None) -> dict:
         report['checked'] += 1
         sizes = _keyframe_sizes(movie)
         reasons = []
-        if len(sizes) > 1:
+        if sizes is None:
+            reasons.append('无法解码视频关键帧（文件可能已损坏）')
+        elif len(sizes) > 1:
             reasons.append('分辨率不一致: ' + ' / '.join(sizes))
         try:
             probe = subprocess.run([
                 'ffprobe', '-v', 'error', '-show_entries',
-                'stream=codec_type,duration', '-of', 'csv=p=0', str(movie)],
+                'stream=codec_type,duration,r_frame_rate,avg_frame_rate',
+                '-of', 'json', str(movie)],
                 check=True, capture_output=True, text=True, timeout=120)
+            payload = json.loads(probe.stdout)
             video_dur = audio_dur = 0.0
-            for line in (probe.stdout or '').splitlines():
-                parts = line.strip().split(',')
-                if len(parts) >= 2:
-                    kind = parts[0]
-                    try:
-                        value = float(parts[-1])
-                    except ValueError:
-                        continue
-                    if kind == 'video':
+            r_fps = avg_fps = 0.0
+            for stream in payload.get('streams') or []:
+                kind = stream.get('codec_type')
+                try:
+                    value = float(stream.get('duration') or 0)
+                except (TypeError, ValueError):
+                    value = 0.0
+                if kind == 'video':
+                    if not video_dur:
                         video_dur = value
-                    elif kind == 'audio':
-                        audio_dur = value
-            if video_dur and audio_dur and abs(video_dur - audio_dur) > 1.0:
+                    if not r_fps:
+                        r_fps = _fps_value(stream.get('r_frame_rate'))
+                    if not avg_fps:
+                        avg_fps = _fps_value(stream.get('avg_frame_rate'))
+                elif kind == 'audio' and not audio_dur:
+                    audio_dur = value
+            if video_dur and audio_dur and abs(video_dur - audio_dur) > 0.5:
                 reasons.append(f'音视频流时长差 {abs(video_dur - audio_dur):.1f} 秒')
+            if r_fps and avg_fps and abs(avg_fps - r_fps) / r_fps > 0.05:
+                reasons.append(f'帧率异常（标称 {r_fps:.2f}，实际 {avg_fps:.2f}）')
         except Exception as exc:
             LOG.debug('cannot probe %s: %s', movie, exc)
+            if not reasons:
+                reasons.append('无法读取流信息（文件可能已损坏）')
         if reasons:
             report['suspicious'].append({
                 'album_id': row.get('album_id'),
