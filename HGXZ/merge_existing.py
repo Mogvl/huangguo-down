@@ -19,6 +19,7 @@ import glob
 import logging
 import re
 import shutil
+import subprocess
 
 from .core import build_movie_filename, write_movie_nfo, sanitize_filename
 from .download import merge_videos, probe_media
@@ -452,6 +453,97 @@ def prune_stale_movie_folders(lib_root: Path, title: str, keep_dir: Path,
         except OSError as exc:
             LOG.warning('cannot remove %s: %s', folder, exc)
     return removed
+
+
+def _keyframe_sizes(path: Path, limit: int | None = None) -> list[str]:
+    """Distinct frame sizes seen among the video keyframes.
+
+    A file merged with stream copy from episodes of different resolutions keeps
+    one declared size in its header but carries frames of the other sizes; that
+    mismatch is what breaks playback. Keyframes are enough to spot it and are
+    much cheaper to scan than decoding everything.
+    """
+    cmd = ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+           '-skip_frame', 'nokey', '-show_entries', 'frame=width,height',
+           '-of', 'csv=p=0', str(path)]
+    try:
+        result = subprocess.run(cmd, check=True, capture_output=True,
+                                text=True, timeout=600)
+    except Exception as exc:
+        LOG.debug('cannot scan %s: %s', path, exc)
+        return []
+    sizes = []
+    for line in (result.stdout or '').splitlines():
+        parts = [x for x in line.strip().split(',') if x.strip()]
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            size = f'{parts[0]}x{parts[1]}'
+            if size not in sizes:
+                sizes.append(size)
+                if limit and len(sizes) > limit:
+                    break
+    return sizes
+
+
+def audit_merged(root: Path, state, *, limit: int | None = None) -> dict:
+    """Find merged movies whose streams were corrupted by stream copying.
+
+    Only files that still exist are inspected. Nothing is modified: the report
+    is meant to be turned into ``--redownload`` calls, because the per-episode
+    files are gone and the merge cannot be repaired in place.
+    """
+    report = {'checked': 0, 'suspicious': [], 'missing': 0}
+    try:
+        rows = state.merge_rows_with_titles()
+    except Exception as exc:
+        LOG.warning('cannot read merges: %s', exc)
+        return report
+    for row in rows:
+        if limit is not None and report['checked'] >= limit:
+            break
+        path = row.get('path') or ''
+        if not path:
+            continue
+        movie = Path(path)
+        if not movie.is_file():
+            report['missing'] += 1
+            continue
+        report['checked'] += 1
+        sizes = _keyframe_sizes(movie)
+        reasons = []
+        if len(sizes) > 1:
+            reasons.append('分辨率不一致: ' + ' / '.join(sizes))
+        try:
+            probe = subprocess.run([
+                'ffprobe', '-v', 'error', '-show_entries',
+                'stream=codec_type,duration', '-of', 'csv=p=0', str(movie)],
+                check=True, capture_output=True, text=True, timeout=120)
+            video_dur = audio_dur = 0.0
+            for line in (probe.stdout or '').splitlines():
+                parts = line.strip().split(',')
+                if len(parts) >= 2:
+                    kind = parts[0]
+                    try:
+                        value = float(parts[-1])
+                    except ValueError:
+                        continue
+                    if kind == 'video':
+                        video_dur = value
+                    elif kind == 'audio':
+                        audio_dur = value
+            if video_dur and audio_dur and abs(video_dur - audio_dur) > 1.0:
+                reasons.append(f'音视频流时长差 {abs(video_dur - audio_dur):.1f} 秒')
+        except Exception as exc:
+            LOG.debug('cannot probe %s: %s', movie, exc)
+        if reasons:
+            report['suspicious'].append({
+                'album_id': row.get('album_id'),
+                'title': row.get('title'),
+                'path': str(movie),
+                'reasons': reasons,
+            })
+            LOG.warning('可疑 %s [%s]: %s', row.get('album_id'),
+                        row.get('title'), '；'.join(reasons))
+    return report
 
 
 def cleanup_merged(root: Path, state, *, dry_run: bool = False) -> dict:

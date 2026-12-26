@@ -895,6 +895,53 @@ jobs:
           st.close()
           PY
 
+      - name: 验证 audit-merge 能找出拼接损坏的文件
+        run: |
+          docker exec hgxz-ci python - <<'PY'
+          import subprocess, pathlib
+          from HGXZ.state import StateDB
+          from HGXZ.merge_existing import audit_merged
+
+          lib = pathlib.Path('/tmp/audit/短剧')
+          lib.mkdir(parents=True, exist_ok=True)
+
+          def ep(path, w, h, rate):
+              subprocess.run([
+                  'ffmpeg','-hide_banner','-loglevel','error','-y',
+                  '-f','lavfi','-i',f'color=c=black:s={w}x{h}:r=25:d=4',
+                  '-f','lavfi','-i',f'sine=frequency=400:duration=4:sample_rate={rate}',
+                  '-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p',
+                  '-c:a','aac','-ar',str(rate),'-shortest',str(path)], check=True)
+
+          a = lib/'a.mp4'; b = lib/'b.mp4'
+          ep(a, 160, 120, 48000)
+          ep(b, 240, 180, 44100)
+
+          broken = lib/'坏剧 (全2集)'; broken.mkdir(exist_ok=True)
+          bmp4 = broken/'坏剧 (全2集).mp4'
+          lst = lib/'l.txt'; lst.write_text(f"file '{a}'\nfile '{b}'\n")
+          subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y',
+                          '-f','concat','-safe','0','-i',str(lst),
+                          '-map','0','-c','copy',str(bmp4)], check=True)
+
+          good = lib/'好剧 (全2集)'; good.mkdir(exist_ok=True)
+          gmp4 = good/'好剧 (全2集).mp4'
+          shutil.copy(a, gmp4)
+
+          st = StateDB(pathlib.Path('/tmp/audit/s.sqlite3'))
+          st.upsert_album(1,'AI成人短剧','坏剧',2,True,str(lib/'坏剧 [huangguo-1]'))
+          st.mark_merge(1, str(bmp4), 2, bmp4.stat().st_size)
+          st.upsert_album(2,'AI成人短剧','好剧',2,True,str(lib/'好剧 [huangguo-2]'))
+          st.mark_merge(2, str(gmp4), 2, gmp4.stat().st_size)
+
+          result = audit_merged(lib, st)
+          ids = [x['album_id'] for x in result['suspicious']]
+          assert ids == [1], f'应只标记坏剧: {result}'
+          assert any('分辨率' in r for r in result['suspicious'][0]['reasons'])
+          print('OK 审计只标记拼接损坏的文件')
+          st.close()
+          PY
+
       - name: 验证容器日志无异常
         run: |
           docker logs hgxz-ci 2>&1 | tee /tmp/ci.log

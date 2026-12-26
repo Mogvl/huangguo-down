@@ -1083,6 +1083,11 @@ def main() -> int:
                              '参数可以是专辑 ID 或剧名的一部分')
     parser.add_argument('--redownload-dry-run', action='store_true',
                         help='配合 --redownload：只列出会重下哪些专辑')
+    parser.add_argument('--audit-merge', action='store_true',
+                        help='检查已合并的电影是否有分辨率跳变/音视频时长差，'
+                             '列出需要 --redownload 重修的剧')
+    parser.add_argument('--audit-limit', type=int, default=None,
+                        help='配合 --audit-merge：最多检查多少个文件')
     parser.add_argument('--cleanup-merged', action='store_true',
                         help='清理已合并剧残留的 TV 剧集目录，并报告重复的电影文件夹')
     parser.add_argument('--cleanup-dry-run', action='store_true',
@@ -1219,6 +1224,22 @@ def main() -> int:
             print(f'重新下载完成：{fixed} 部')
         finally:
             archiver.state.close()
+        return 0
+
+    if args.audit_merge:
+        from .merge_existing import audit_merged
+        state = StateDB(Path(config['state']['database']))
+        try:
+            result = audit_merged(Path(config['download']['root']), state,
+                                  limit=args.audit_limit)
+        finally:
+            state.close()
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if result['suspicious']:
+            print(f"\n共 {len(result['suspicious'])} 部可疑，可用下面命令重修：")
+            ids = ' '.join(f"--redownload {item['album_id']}"
+                           for item in result['suspicious'][:20])
+            print(f'  python -m HGXZ.cli {ids}')
         return 0
 
     if args.cleanup_merged:

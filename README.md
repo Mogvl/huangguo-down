@@ -239,6 +239,34 @@ docker exec huangguo-down python -m HGXZ.cli --redownload 17102 --redownload-dry
 
 想在 WebUI 里找到专辑 ID：专辑列表里每部剧的标题旁就是它的 `huangguo-xxxx` 编号。
 
+### 先查出哪些文件坏了
+
+合并后分集被删，坏文件没法就地判断，但可以用审计命令扫一遍已合并的电影：
+
+```bash
+docker exec huangguo-down python -m HGXZ.cli --audit-merge
+docker exec huangguo-down python -m HGXZ.cli --audit-merge --audit-limit 50   # 只抽查前 50 个
+```
+
+它会对每个合并文件做两项检查，命中任意一项就列为可疑：
+
+- **分辨率跳变**：读取关键帧，如果文件里存在两种以上分辨率，说明是拿不同清晰度的分集硬拼的
+- **音视频流时长差**：两条流长度相差超过 1 秒，说明音频被错解
+
+输出会直接给出需要修的命令，例如：
+
+```json
+{
+  "checked": 485,
+  "suspicious": [
+    {"album_id": 17102, "title": "母子乱伦之夜",
+     "reasons": ["分辨率不一致: 720x1280 / 1080x1920", "音视频流时长差 29.9 秒"]}
+  ]
+}
+```
+
+把它列出的 ID 逐个（或一起）交给 `--redownload` 即可。485 个文件全扫一遍大约十几分钟，建议先 `--audit-limit` 抽查。
+
 几点说明：
 
 - 已经合并过的剧会被自动跳过，重复执行没有副作用
