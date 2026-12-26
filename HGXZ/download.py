@@ -347,7 +347,13 @@ def merge_videos(sources: list[Path], destination: Path,
     def normalize_sources() -> list[Path]:
         """Re-time each episode on its own so the concat list stays uniform."""
         out: list[Path] = []
+        total = len(sources)
         for index, src in enumerate(sources, 1):
+            # Re-encoding video takes about a minute per episode, so report
+            # progress: otherwise the merge looks hung for half an hour.
+            if index == 1 or index % 5 == 0 or index == total:
+                LOG.info('归一化 %d/%d 集（统一音频%s）', index, total,
+                         '与分辨率' if not video_ok else '')
             norm = workdir / f'norm-{index:03d}.mp4'
             cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'warning', '-y',
                    '-i', str(src), '-map', '0:v:0', '-map', '0:a:0?']

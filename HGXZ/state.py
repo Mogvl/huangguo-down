@@ -381,6 +381,18 @@ class StateDB:
             self.conn.execute('DELETE FROM merges WHERE album_id=?', (album_id,))
             self.conn.commit()
 
+    def reset_album(self, album_id: int) -> None:
+        """Forget every episode and merge record so the show is fetched again.
+
+        Used to repair a merged file whose audio/video drifted out of sync: the
+        per-episode downloads were deleted after merging, so the only way back
+        is to download the episodes again and merge them with the fixed code.
+        """
+        with self._lock:
+            self.conn.execute('DELETE FROM episodes WHERE album_id=?', (album_id,))
+            self.conn.execute('DELETE FROM merges WHERE album_id=?', (album_id,))
+            self.conn.commit()
+
     def reset_failed(self, album_id: int | None = None) -> int:
         with self._lock:
             if album_id is not None:

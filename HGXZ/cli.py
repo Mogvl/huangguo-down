@@ -1076,6 +1076,13 @@ def main() -> int:
     parser.add_argument('--json', action='store_true')
     parser.add_argument('--force-merge', action='store_true',
                         help='配合 --merge-existing：已有合并文件也重新合并')
+    parser.add_argument('--redownload', action='append', default=None,
+                        metavar='ID|剧名',
+                        help='重新下载指定专辑并重新合并（可重复）：'
+                             '用于修复合并后音画不同步、分集已被删除的文件。'
+                             '参数可以是专辑 ID 或剧名的一部分')
+    parser.add_argument('--redownload-dry-run', action='store_true',
+                        help='配合 --redownload：只列出会重下哪些专辑')
     parser.add_argument('--cleanup-merged', action='store_true',
                         help='清理已合并剧残留的 TV 剧集目录，并报告重复的电影文件夹')
     parser.add_argument('--cleanup-dry-run', action='store_true',
@@ -1144,6 +1151,75 @@ def main() -> int:
               else f"扫描 {result['albums']} 个专辑，合并 {result['merged']} 个，"
                    f"跳过 {result['skipped']} 个，失败 {result['failed']} 个")
         return 0 if result['failed'] == 0 else 1
+
+    if args.redownload:
+        from .core import sanitize_filename as _sanitize
+        archiver = Archiver(config)
+        targets: list[int] = []
+        try:
+            for wanted in args.redownload:
+                text = str(wanted).strip()
+                if text.isdigit():
+                    targets.append(int(text))
+                    continue
+                matches = [row for row in archiver.state.all_albums()
+                           if text and text in (row['title'] or '')]
+                if not matches:
+                    print(f'找不到剧名包含「{text}」的专辑')
+                    continue
+                for row in matches:
+                    print(f'匹配到 {row["id"]}  {row["title"]}')
+                    targets.append(row['id'])
+
+            fixed = 0
+            for album_id in dict.fromkeys(targets):
+                row = archiver.state.album_row(album_id)
+                if row is None:
+                    print(f'专辑 {album_id} 不在状态库，跳过')
+                    continue
+                merge = archiver.state.merge_row(album_id)
+                old_path = Path(merge['path']) if merge and merge['path'] else None
+                label = f'{album_id} [{row["title"]}]'
+                if args.redownload_dry_run:
+                    state = '已合并' if old_path else '未合并'
+                    print(f'[dry-run] 会重下 {label}（{state}，'
+                          f'{row["episode_count"]} 集）')
+                    continue
+                print(f'重下 {label} ...')
+                category = (archiver._resolve_category(row['category'])
+                            or config['site']['categories'][0])
+                archiver.state.reset_album(album_id)
+                result = archiver.sync_album(album_id, category, force=True,
+                                             max_episodes=args.max_episodes)
+                if result.get('failed_episodes'):
+                    print(f'  有 {len(result["failed_episodes"])} 集失败，保留旧文件')
+                    continue
+                fresh = archiver.state.merge_row(album_id)
+                new_path = Path(fresh['path']) if fresh and fresh['path'] else None
+                # Replacing the same name is done by the merge itself; a
+                # different name (episode count changed) leaves the old broken
+                # file behind, so drop it together with its sidecars.
+                if (old_path and old_path.is_file()
+                        and (new_path is None or old_path != new_path)):
+                    for sidecar in (old_path,
+                                    old_path.with_suffix('.nfo'),
+                                    old_path.with_name(f'{old_path.stem}-poster.jpg')):
+                        try:
+                            sidecar.unlink(missing_ok=True)
+                        except OSError as exc:
+                            LOG.warning('无法删除旧文件 %s: %s', sidecar, exc)
+                    try:
+                        if old_path.parent.is_dir() and not any(old_path.parent.iterdir()):
+                            old_path.parent.rmdir()
+                    except OSError:
+                        pass
+                    print(f'  已删除旧的损坏文件 {old_path}')
+                fixed += 1
+                print(f'  完成 -> {new_path or "（未生成合并文件）"}')
+            print(f'重新下载完成：{fixed} 部')
+        finally:
+            archiver.state.close()
+        return 0
 
     if args.cleanup_merged:
         from .merge_existing import cleanup_merged
