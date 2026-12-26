@@ -233,17 +233,70 @@ def download_hls(url: str, destination: Path, referer: str, minimum_duration: fl
         raise
 
 
+def _stream_signature(path: Path) -> dict:
+    """The parameters the concat demuxer cannot convert when stream-copying."""
+    try:
+        result = subprocess.run([
+            'ffprobe', '-v', 'error', '-show_entries',
+            'stream=codec_type,codec_name,width,height,pix_fmt,sample_rate,channels',
+            '-of', 'json', str(path)
+        ], check=True, capture_output=True, text=True)
+        payload = json.loads(result.stdout)
+    except Exception as exc:
+        LOG.debug('cannot probe %s: %s', path, exc)
+        return {'audio': None, 'video': None}
+    audio = video = None
+    for stream in payload.get('streams') or []:
+        kind = stream.get('codec_type')
+        if kind == 'audio' and audio is None:
+            audio = (stream.get('codec_name'),
+                     str(stream.get('sample_rate') or ''),
+                     str(stream.get('channels') or ''))
+        elif kind == 'video' and video is None:
+            video = (stream.get('codec_name'),
+                     str(stream.get('width') or ''),
+                     str(stream.get('height') or ''))
+    return {'audio': audio, 'video': video}
+
+
+def _duration_of(path: Path) -> float:
+    try:
+        result = subprocess.run([
+            'ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+            '-of', 'default=nw=1:nk=1', str(path)
+        ], check=True, capture_output=True, text=True)
+        return float(result.stdout.strip() or 0)
+    except Exception:
+        return 0.0
+
+
+def _concat_listing(paths: list[Path], listing: Path) -> Path:
+    with listing.open('w', encoding='utf-8') as fh:
+        for path in paths:
+            # The concat demuxer treats ' as a quote delimiter.
+            escaped = str(path.resolve()).replace("'", "'\\''")
+            fh.write(f"file '{escaped}'\n")
+    return listing
+
+
 def merge_videos(sources: list[Path], destination: Path,
                  timeout: float | None = None) -> dict:
-    """Concatenate several videos into one file, stream-copying when possible.
+    """Concatenate several videos into one file, keeping A/V in sync.
 
-    All episodes of a show come from the same encoder, so the concat demuxer
-    with ``-c copy`` is lossless and fast. If the audio codec changes midway
-    (some CDNs switch profiles) the copy fails and we fall back to re-encoding
-    only the audio, which is cheap compared to a full transcode.
+    Stream copy is only safe when every source truly shares the same audio and
+    video parameters. A show whose episodes were uploaded at different times can
+    mix 48kHz and 44.1kHz audio; the concat demuxer then mis-times the audio,
+    each such episode shrinks by about 8% and the picture drifts further out of
+    sync, while ffmpeg still exits 0 and only prints "Non-monotonous DTS". The
+    old failure-driven fallback therefore never ran and the broken file was kept.
 
-    The output is written to a temporary sibling and moved into place, so an
-    interrupted merge never leaves a half file where Emby can index it.
+    Mismatched sources are normalised one at a time first (video copied, audio
+    re-encoded to the first episode's rate/layout), and only then concatenated.
+    Normalising per file is what keeps the timeline correct: passing mixed audio
+    straight to the concat demuxer corrupts it even with -c:a on the output.
+
+    Every plan that uses stream copy is verified afterwards against the summed
+    input duration, because timestamp corruption does not raise an error.
     """
     if not sources:
         raise ValueError('merge needs at least one source')
@@ -252,57 +305,136 @@ def merge_videos(sources: list[Path], destination: Path,
             raise FileNotFoundError(src)
 
     destination.parent.mkdir(parents=True, exist_ok=True)
-    # Write the partial output through tempfile so the name never depends on
-    # Write the partial output next to the destination, on the same filesystem,
-    # so the final os.replace is a cheap rename. Putting it under /tmp (tmpfs)
-    # makes os.replace fail with EXDEV (Invalid cross-device link) when the
-    # media library is a separate mount, which is the normal NAS setup.
     workdir = destination.parent / f'.merge-{os.getpid()}'
     try:
         workdir.mkdir(parents=True, exist_ok=True)
     except OSError:
-        # Fall back to a temp dir only if the destination's filesystem rejects
-        # the sidecar directory (e.g. a read-only mount); in that case the
-        # caller's own volume is still where the file ends up via copy.
         workdir = Path(tempfile.mkdtemp(prefix='merge-'))
     partial = workdir / 'partial.mp4'
-    try:
-        listing = workdir / 'concat.txt'
+
+    signatures = [_stream_signature(src) for src in sources]
+    audio_sig = next((x['audio'] for x in signatures if x['audio']), None)
+    video_sig = next((x['video'] for x in signatures if x['video']), None)
+    audio_ok = all(x['audio'] in (None, audio_sig) for x in signatures)
+    video_ok = all(x['video'] in (None, video_sig) for x in signatures)
+    if not audio_ok:
+        LOG.warning('merge: 音频参数不一致（首集 %s），先逐集归一化再拼接，'
+                    '否则音画会逐渐错位', audio_sig)
+    if not video_ok:
+        LOG.warning('merge: 视频参数不一致（首集 %s），需要重编码视频', video_sig)
+
+    def audio_args() -> list[str]:
+        args = ['-c:a', 'aac', '-b:a', '192k']
+        if audio_sig:
+            rate, channels = audio_sig[1], audio_sig[2]
+            if rate.isdigit():
+                args += ['-ar', rate]
+            if channels.isdigit():
+                args += ['-ac', channels]
+        return args
+
+    def video_args() -> list[str]:
+        args = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+                '-pix_fmt', 'yuv420p']
+        if video_sig and video_sig[1].isdigit() and video_sig[2].isdigit():
+            args += ['-vf', f'scale={video_sig[1]}:{video_sig[2]},setsar=1']
+        return args
+
+    expected = sum(_duration_of(src) for src in sources)
+    tolerance = max(2.0, expected * 0.01)
+    tail = ['-movflags', '+faststart', '-f', 'mp4', str(partial)]
+
+    def normalize_sources() -> list[Path]:
+        """Re-time each episode on its own so the concat list stays uniform."""
+        out: list[Path] = []
+        for index, src in enumerate(sources, 1):
+            norm = workdir / f'norm-{index:03d}.mp4'
+            cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'warning', '-y',
+                   '-i', str(src), '-map', '0:v:0', '-map', '0:a:0?']
+            cmd += ['-c:v', 'copy'] if video_ok else video_args()
+            cmd += audio_args()
+            cmd += ['-fflags', '+genpts', '-avoid_negative_ts', 'make_zero',
+                    '-movflags', '+faststart', '-f', 'mp4', str(norm)]
+            subprocess.run(cmd, check=True, capture_output=True, text=True,
+                           timeout=timeout)
+            out.append(norm)
+        return out
+
+    def run_plan(label: str, inputs: list[Path]) -> bool:
+        listing = _concat_listing(inputs, workdir / f'list-{label}.txt')
+        partial.unlink(missing_ok=True)
+        cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'warning', '-y',
+               '-analyzeduration', '100M', '-probesize', '100M',
+               '-f', 'concat', '-safe', '0', '-i', str(listing),
+               '-map', '0', '-c', 'copy'] + tail
+        try:
+            result = subprocess.run(cmd, check=True, capture_output=True,
+                                    text=True, timeout=timeout)
+        except subprocess.CalledProcessError as exc:
+            LOG.warning('merge plan %s failed: %s', label,
+                        (exc.stderr or '').strip()[-300:])
+            return False
+        return _validate(result.stderr or '')
+
+    def run_encode_fallback(label: str) -> bool:
+        listing = workdir / 'list-fallback.txt'
         with listing.open('w', encoding='utf-8') as fh:
             for src in sources:
-                # The concat demuxer treats ' as a quote delimiter.
                 escaped = str(src.resolve()).replace("'", "'\\''")
                 fh.write(f"file '{escaped}'\n")
-
-        base = [
-            'ffmpeg', '-hide_banner', '-loglevel', 'warning', '-y',
-            '-analyzeduration', '100M', '-probesize', '100M',
-            '-fflags', '+igndts+genpts',
-            '-f', 'concat', '-safe', '0', '-i', str(listing),
-            '-avoid_negative_ts', 'make_zero',
-            '-map', '0',
-        ]
-        cmd = base + ['-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', str(partial)]
+        partial.unlink(missing_ok=True)
+        cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'warning', '-y',
+               '-analyzeduration', '100M', '-probesize', '100M',
+               '-f', 'concat', '-safe', '0', '-i', str(listing), '-map', '0',
+               *video_args(), *audio_args()] + tail
         try:
-            subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=timeout)
+            result = subprocess.run(cmd, check=True, capture_output=True,
+                                    text=True, timeout=timeout)
         except subprocess.CalledProcessError as exc:
-            LOG.warning('merge copy failed, retrying with audio transcode: %s',
+            LOG.warning('merge plan %s failed: %s', label,
                         (exc.stderr or '').strip()[-300:])
-            cmd2 = base + ['-c:v', 'copy', '-c:a', 'aac',
-                           '-movflags', '+faststart', '-f', 'mp4', str(partial)]
-            try:
-                subprocess.run(cmd2, check=True, capture_output=True, text=True, timeout=timeout)
-            except subprocess.CalledProcessError as exc2:
-                raise RuntimeError(
-                    f'merge failed: {(exc2.stderr or "").strip()[-800:]}') from exc2
+            return False
+        return _validate(result.stderr or '', check_copy=False)
 
+    def _validate(stderr: str, *, check_copy: bool = True) -> bool:
         if not partial.is_file():
-            raise RuntimeError('ffmpeg produced no output file')
+            LOG.warning('merge produced no output file')
+            return False
+        if check_copy and 'non-monotonous dts' in stderr.lower():
+            # AAC priming makes this warning show up even for perfectly
+            # synced, identical episodes, so it is only worth a note: the
+            # definitive parameter check above decides whether copy is safe.
+            LOG.debug('merge: non-monotonic DTS while concatenating (harmless '
+                      'when audio parameters match)')
+        actual = _duration_of(partial)
+        if expected > 0 and abs(actual - expected) > tolerance:
+            LOG.warning('合并结果时长 %.1fs 与预期 %.1fs 不符，判定失败重试',
+                        actual, expected)
+            return False
+        return True
+
+    try:
+        done = False
+        if audio_ok and video_ok:
+            done = run_plan('copy', sources)
+            if not done:
+                LOG.info('merge: 直接拼接失败，改为逐集归一化后拼接')
+        if not done:
+            try:
+                normalized = normalize_sources()
+            except subprocess.CalledProcessError as exc:
+                LOG.warning('normalize failed: %s',
+                            (exc.stderr or '').strip()[-300:])
+            else:
+                done = run_plan('normalized', normalized)
+        if not done:
+            done = run_encode_fallback('reencode')
+        if not done:
+            raise RuntimeError('merge failed: every plan produced an unusable file')
+
         info = probe_media(partial)
         if not info.get('video'):
             raise RuntimeError(f'merged file has no video stream: {info}')
-        # os.replace is a rename and fails across filesystems (EXDEV); fall back
-        # to a copy+delete so merges onto a separate media mount still work.
         try:
             os.replace(partial, destination)
         except OSError as exc:
@@ -315,9 +447,4 @@ def merge_videos(sources: list[Path], destination: Path,
         partial.unlink(missing_ok=True)
         raise
     finally:
-        # Only remove the sidecar directory we created next to the destination;
-        # never recurse into a system temp dir we did not fully own.
-        if str(workdir).startswith(str(destination.parent)):
-            shutil.rmtree(workdir, ignore_errors=True)
-        else:
-            shutil.rmtree(workdir, ignore_errors=True)
+        shutil.rmtree(workdir, ignore_errors=True)
