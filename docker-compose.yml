@@ -50,10 +50,10 @@ services:
     volumes:
       # ↓↓↓ 把下面四个宿主机路径改成你 NAS 上的真实路径 ↓↓↓
       # 目录不存在时 Docker 会自动创建，但属主是 root，建议先手动 mkdir
-      - /volume1/docker/huangguo-down/config:/config
-      - /volume1/docker/huangguo-down/data:/data
-      - /volume1/docker/huangguo-down/logs:/logs
-      - /volume1/media/黄果:/media
+      - /volume3/短剧/huangguo/config:/config
+      - /volume3/短剧/huangguo/data:/data
+      - /volume3/短剧/huangguo/logs:/logs
+      - /volume3/短剧/huangguo/huangguo:/media
 
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7731/healthz"]

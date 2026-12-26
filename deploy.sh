@@ -54,8 +54,8 @@ can_build() { [ -f Dockerfile ]; }
 # ---------------------------------------------------------------- 数据目录
 # compose 文件里的宿主机路径必须真实存在且可写，否则 Docker 会以 root 建目录，
 # 之后 Emby 读不到。这里提前按 compose 里的映射建好。
-DATA_ROOT=${DATA_ROOT:-/volume1/docker/huangguo-down}
-MEDIA_ROOT=${MEDIA_ROOT:-/volume1/media/黄果}
+DATA_ROOT=${DATA_ROOT:-/volume3/短剧/huangguo}
+MEDIA_ROOT=${MEDIA_ROOT:-/volume3/短剧/huangguo/huangguo}
 
 ensure_dirs() {
     for d in "$DATA_ROOT/config" "$DATA_ROOT/data" "$DATA_ROOT/logs" "$MEDIA_ROOT"; do
@@ -203,8 +203,8 @@ case "${1:-up}" in
   clean       清理数据目录（危险）
 
 环境变量:
-  DATA_ROOT   默认 /volume1/docker/huangguo-down
-  MEDIA_ROOT  默认 /volume1/media/黄果
+  DATA_ROOT   默认 /volume3/短剧/huangguo
+  MEDIA_ROOT  默认 /volume3/短剧/huangguo/huangguo
 EOF
         exit 1 ;;
 esac

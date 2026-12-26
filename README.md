@@ -15,16 +15,16 @@
 SSH 登录 NAS 后执行（路径可按需改）：
 
 ```bash
-mkdir -p /volume1/docker/huangguo-down/{config,data,logs}
-mkdir -p /volume1/media/黄果
+mkdir -p /volume3/短剧/huangguo/{config,data,logs}
+mkdir -p /volume3/短剧/huangguo/huangguo
 ```
 
-> 绿联的共享文件夹一般在 `/volume1`、`/volume2` 下。不确定的话用 `df -h` 或 `ls /volume1` 看一下实际名字。
+> 绿联的共享文件夹一般在 `/volume1`、`/volume2`、`/volume3` 下。不确定的话用 `df -h` 或 `ls /volume3` 看一下实际名字。
 > 先手动建目录很重要：Docker 自动创建的目录属主是 root，之后 Emby/Jellyfin 可能读不到。
 
 ### 第二步：写 `docker-compose.yml`
 
-在 `/volume1/docker/huangguo-down/` 下新建 `docker-compose.yml`，内容如下（**把 `volumes` 里四个宿主机路径改成你的实际路径**）：
+在 `/volume3/短剧/huangguo/` 下新建 `docker-compose.yml`，内容如下（**把 `volumes` 里四个宿主机路径改成你的实际路径**）：
 
 ```yaml
 # 黄果下载 · 一键部署（只用预构建镜像，不需要源码）
@@ -79,10 +79,10 @@ services:
     volumes:
       # ↓↓↓ 把下面四个宿主机路径改成你 NAS 上的真实路径 ↓↓↓
       # 目录不存在时 Docker 会自动创建，但属主是 root，建议先手动 mkdir
-      - /volume1/docker/huangguo-down/config:/config
-      - /volume1/docker/huangguo-down/data:/data
-      - /volume1/docker/huangguo-down/logs:/logs
-      - /volume1/media/黄果:/media
+      - /volume3/短剧/huangguo/config:/config
+      - /volume3/短剧/huangguo/data:/data
+      - /volume3/短剧/huangguo/logs:/logs
+      - /volume3/短剧/huangguo/huangguo:/media
 
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7731/healthz"]
@@ -101,14 +101,14 @@ services:
 懒得手写就直接下载：
 
 ```bash
-cd /volume1/docker/huangguo-down
+cd /volume3/短剧/huangguo
 curl -O https://raw.githubusercontent.com/Mogvl/huangguo-down/main/docker-compose.yml
 ```
 
 ### 第三步：启动
 
 ```bash
-cd /volume1/docker/huangguo-down
+cd /volume3/短剧/huangguo
 docker compose up -d
 ```
 
@@ -145,7 +145,7 @@ cd huangguo-down
 
 脚本会检查 Docker、建数据目录、判断该构建还是拉镜像、启动并打印地址。其他命令：`logs` / `status` / `restart` / `stop` / `down` / `update` / `clean`。
 
-数据目录想改：`DATA_ROOT=/volume2/xxx MEDIA_ROOT=/volume2/yyy ./deploy.sh`，同时改 `docker-compose.yml` 里对应路径。
+数据目录默认是 `/volume3/短剧/huangguo`（配置/状态/日志）和 `/volume3/短剧/huangguo/huangguo`（视频）。想改：`DATA_ROOT=/volume2/xxx MEDIA_ROOT=/volume2/yyy ./deploy.sh`，同时改 `docker-compose.yml` 里对应路径。
 
 ### 从源码构建（可选）
 
@@ -240,7 +240,7 @@ docker exec huangguo-down python -m HGXZ.cli --merge-existing --force-merge     
 docker exec huangguo-down python -m HGXZ.cli --merge-existing --keep-episodes   # 保留分集
 ```
 
-不填路径时用配置里的媒体根目录，也可以显式指定：`--merge-existing /media/黄果/AI成人短剧`。
+不填路径时用配置里的媒体根目录，也可以显式指定：`--merge-existing /media/AI成人短剧`。
 
 ### 合并后音画不同步怎么办
 
@@ -343,7 +343,7 @@ docker exec huangguo-down python -m HGXZ.cli --audit-merge --audit-limit 50   # 
 不需要克隆整个仓库，只要两个文件：
 
 ```bash
-mkdir -p /volume1/docker/huangguo-down && cd /volume1/docker/huangguo-down
+mkdir -p /volume3/短剧/huangguo && cd /volume3/短剧/huangguo
 curl -O https://raw.githubusercontent.com/Mogvl/huangguo-down/main/docker-compose.yml
 # 编辑里面的四个宿主机路径，然后：
 docker compose up -d
@@ -361,7 +361,7 @@ cd huangguo-down
 
 脚本会自动判断：目录里有 `Dockerfile` 就本地构建，没有就拉预构建镜像。
 
-数据目录默认 `/volume1/docker/huangguo-down`（配置/状态/日志）和 `/volume1/media/黄果`（视频）。想改：
+数据目录默认 `/volume3/短剧/huangguo`（配置/状态/日志）和 `/volume3/短剧/huangguo/huangguo`（视频）。想改：
 
 ```bash
 DATA_ROOT=/volume2/docker/huangguo-down MEDIA_ROOT=/volume2/media/黄果 ./deploy.sh
@@ -394,12 +394,12 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
    | 宿主机路径 | 容器路径 | 用途 |
    |---|---|---|
-   | `/volume1/docker/huangguo-down/config` | `/config` | `config.json` |
-   | `/volume1/docker/huangguo-down/data` | `/data` | SQLite 状态库 |
-   | `/volume1/docker/huangguo-down/logs` | `/logs` | 轮转日志 |
-   | `/volume1/media/黄果` | `/media` | 下载的视频 |
+   | `/volume3/短剧/huangguo/config` | `/config` | `config.json` |
+   | `/volume3/短剧/huangguo/data` | `/data` | SQLite 状态库 |
+   | `/volume3/短剧/huangguo/logs` | `/logs` | 轮转日志 |
+   | `/volume3/短剧/huangguo/huangguo` | `/media` | 下载的视频 |
 
-5. **环境变量**：`TZ=Asia/Shanghai`、`SCHEDULE=03:30`、`UMASK=000`、`HGXZ_PORT=7731`、`HGXZ_API_PORT=7732`
+5. **环境变量**：`TZ=Asia/Shanghai`、`SCHEDULE=03:30`、`UMASK=000`、`HGXZ_PORT=7731`、`HGXZ_API_PORT=7732`、`HGXZ_SYNC_ON_START=0`、`HGXZ_MERGE=1`、`HGXZ_MERGE_DELETE=1`、`HGXZ_MERGE_ONLY_WHEN_COMPLETE=0`
 6. **命令** 留空（镜像默认 `--daemon`）
 
 ### 验证
