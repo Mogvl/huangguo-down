@@ -302,7 +302,9 @@ docker exec huangguo-down python -m HGXZ.cli --audit-merge --audit-limit 50   # 
 
 - **合并是不可逆的**：分集删除后如果合并文件损坏，只能重新下载。介意的话把 `HGXZ_MERGE_DELETE` 设为 `0`，保留分集。
 - 合并需要 ffmpeg 重新封装，一部 80 集的剧大约占用 1-2 分钟 CPU，期间日志会显示 `merging N file(s)`。
-- 合并只在**该剧所有集都下载成功**时进行；有失败集时会跳过，等下次重试成功后再合并。
+- 合并在该剧没有待下载的集时进行。下载失败的集（站点没提供、已下架或当时网络失败）会被省略并附在电影末尾顺序之外，不阻止其余集合并；之后同步会按失败冷却时间重试它们。
+- 合并后的剧每 `HGXZ_RECHECK_DAYS` 天（默认 7 天）会重新抓一次详情页，发现站点新增的集数后增量追加进电影。
+- 如果之前被省略的某一集（位于已合并范围内）之后下载成功了，它无法按集序插入已有电影，日志会提示用 `--redownload <ID>` 重下重修整部剧。
 - 已经下载好但没合并的旧数据，把 `HGXZ_MERGE` 设为 `1` 再跑一次同步即可补齐。
 
 ---
@@ -416,11 +418,13 @@ curl http://<NAS的IP>:7732/healthz   # 后端
 |---|---|---|
 | `TZ` | `Asia/Shanghai` | 容器时区，影响定时任务 |
 | `SCHEDULE` | `03:30` | 每日同步时间 `HH:MM` |
+| `DAEMON` | 镜像内 `true` | 常驻模式开关（等同 `--daemon`；显式子命令优先） |
 | `HGXZ_SYNC_ON_START` | `1`（compose 里为 `0`） | 启动时是否立即同步一次 |
 | `UMASK` | `022`（镜像）/ `000`（compose） | 新文件权限掩码 |
 | `PUID` / `PGID` | 空 | 以指定 uid/gid 运行（需 root 启动） |
 | `HGXZ_PORT` | `7731` | 前端 WebUI 端口 |
 | `HGXZ_API_PORT` | `7732` | 后端 API 端口（`0` 或与前端相同 = 单端口） |
+| `HGXZ_HOST` | `0.0.0.0` | 监听地址 |
 | `HGXZ_WEB_TOKEN` | 空 | WebUI 共享口令，空=不鉴权 |
 | `HGXZ_MEDIA_ROOT` | `/media` | 视频根目录 |
 | `HGXZ_STATE_DB` | `/data/state.sqlite3` | 状态库路径 |
@@ -433,7 +437,7 @@ curl http://<NAS的IP>:7732/healthz   # 后端
 | `HGXZ_ATTEMPTS` | `2` | 单域名重试次数（应对 TLS 中断） |
 | `HGXZ_RETRIES` | `3` | 单集重试次数 |
 | `HGXZ_MINIMUM_DURATION` | `3` | 有效视频最短时长（秒） |
-| `HGXZ_RECHECK_DAYS` | `7` | 已完结专辑复查间隔（天） |
+| `HGXZ_RECHECK_DAYS` | `7` | 已完结 / 已合并专辑复查间隔（天） |
 | `HGXZ_FAILURE_COOLDOWN_HOURS` | `24` | 失败集冷却时间（小时） |
 | `HGXZ_EPISODE_TIMEOUT` | `1800` | 单集下载超时（秒） |
 | `HGXZ_USERNAME` / `HGXZ_PASSWORD` | 空 | 可选：站点账号。默认无需登录即可播放和下载；只有站点要求登录（日志报 `empty video_url`）时才需要填写 |

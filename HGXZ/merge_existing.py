@@ -15,14 +15,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import json
-import glob
 import logging
 import re
 import shutil
 import subprocess
 
-from .core import build_movie_filename, write_movie_nfo, sanitize_filename
-from .download import merge_videos, probe_media
+from .core import sanitize_filename, write_movie_nfo
+from .download import merge_videos
 
 
 LOG = logging.getLogger('HGXZ')
@@ -65,13 +64,60 @@ def _read_title(album_dir: Path) -> tuple[str, int]:
     return name, 0
 
 
+def _plan_merge(album_dir: Path, title: str, episodes: list[LocalEpisode]) -> dict:
+    """Decide how the loose episode files relate to an existing merged movie.
+
+    Modes:
+      fresh       no movie yet -> merge every loose episode file
+      incremental a movie exists and loose files extend it contiguously
+      leftovers   the movie already contains every loose file (duplicates)
+      waiting     loose files start after a gap and cannot be appended yet
+    """
+    from .core import movie_target
+    existing = find_existing_movie(album_dir.parent, title)
+    if existing is None:
+        numbers = sorted(e.number for e in episodes)
+        n = max(numbers)
+        _dir, target = movie_target(title, n, album_dir.parent)
+        return {'mode': 'fresh', 'target': target, 'prefix': None,
+                'leftovers': [], 'sources': sorted(episodes, key=lambda e: e.number),
+                'covered': set(numbers), 'n': n, 'deferred': []}
+    k = episode_count_from_name(existing.stem)
+    leftovers = [e for e in episodes if e.number <= k]
+    newer = sorted((e for e in episodes if e.number > k), key=lambda e: e.number)
+    contiguous: list[LocalEpisode] = []
+    expect = k + 1
+    for ep in newer:
+        if ep.number == expect:
+            contiguous.append(ep)
+            expect += 1
+        else:
+            break
+    deferred = newer[len(contiguous):]
+    if contiguous:
+        n = contiguous[-1].number
+        _dir, target = movie_target(title, n, album_dir.parent)
+        covered = set(range(1, k + 1)) | {e.number for e in contiguous}
+        return {'mode': 'incremental', 'target': target, 'prefix': existing,
+                'leftovers': leftovers, 'sources': contiguous,
+                'covered': covered, 'n': n, 'deferred': deferred}
+    if leftovers:
+        return {'mode': 'leftovers', 'target': existing, 'prefix': None,
+                'leftovers': leftovers, 'sources': [],
+                'covered': set(range(1, k + 1)), 'n': k, 'deferred': deferred}
+    return {'mode': 'waiting', 'target': existing, 'prefix': None,
+            'leftovers': [], 'sources': [], 'covered': set(), 'n': k,
+            'deferred': deferred}
+
+
 def merge_library(root: Path, *, delete_episodes: bool = True,
                   dry_run: bool = False, force: bool = False,
                   state=None) -> dict:
     """Merge every album folder under ``root`` that still has loose episodes.
 
-    ``force`` re-merges shows that already have a movie file, which is useful
-    after changing the naming or when a previous merge looked wrong.
+    ``force`` rebuilds a movie from its loose episode files only when they
+    cover it completely. A movie is never rebuilt from a partial set of
+    leftovers, and the movie file is never one of its own merge inputs.
     """
     result = {'albums': 0, 'merged': 0, 'skipped': 0, 'failed': 0, 'details': []}
     # Older merges recorded merged_episodes=0, which makes episode_done think
@@ -84,9 +130,10 @@ def merge_library(root: Path, *, delete_episodes: bool = True,
     if not root.is_dir():
         raise FileNotFoundError(f'media root not found: {root}')
 
-    _migrate_legacy_flat_movies(root)
-    if state is not None:
-        _backfill_merge_table(root, state)
+    if not dry_run:
+        _migrate_legacy_flat_movies(root)
+        if state is not None:
+            _backfill_merge_table(root, state)
 
     album_dirs = sorted(p.parent for p in root.rglob('tvshow.nfo'))
     # A folder that only has episodes (no tvshow.nfo) still deserves merging.
@@ -100,37 +147,50 @@ def merge_library(root: Path, *, delete_episodes: bool = True,
             continue
         result['albums'] += 1
         title, album_id = _read_title(album_dir)
-        from .core import movie_target
-        # Reuse a longer existing movie instead of merging a handful of leftover
-        # episodes into a shorter one: that used to replace a complete (全5集)
-        # file with a (全2集) rebuilt from the leftovers, silently losing data.
-        covered_movie = find_existing_movie(album_dir.parent, title)
-        if covered_movie is not None:
-            covered = episode_count_from_name(covered_movie.stem)
-            if covered >= len(episodes):
-                _dir, target = movie_target(title, covered, album_dir.parent)
-            else:
-                _dir, target = movie_target(title, len(episodes), album_dir.parent)
-        else:
-            _dir, target = movie_target(title, len(episodes), album_dir.parent)
+        plan = _plan_merge(album_dir, title, episodes)
+        mode = plan['mode']
+        target: Path = plan['target']
 
-        if target.is_file() and not force:
+        if mode == 'leftovers' and force:
+            # --force-merge: rebuild when the loose files still cover the whole
+            # movie (e.g. the per-episode files were kept on purpose).
+            numbers = sorted(e.number for e in plan['leftovers'])
+            if numbers == list(range(1, plan['n'] + 1)):
+                plan = {'mode': 'fresh', 'target': target, 'prefix': None,
+                        'leftovers': [],
+                        'sources': sorted(plan['leftovers'], key=lambda e: e.number),
+                        'covered': set(numbers), 'n': plan['n'], 'deferred': []}
+                mode = 'fresh'
+
+        if mode == 'waiting':
+            result['skipped'] += 1
+            result['details'].append({'dir': str(album_dir), 'status': 'waiting-gap'})
+            LOG.warning('%s: 已有合并电影 %s，但残留分集 %s 与集序不连续，暂不合并',
+                        album_dir.name, target.name,
+                        sorted(e.number for e in episodes)[:10])
+            continue
+
+        if mode == 'leftovers':
             result['skipped'] += 1
             result['details'].append({'dir': str(album_dir), 'status': 'already-merged'})
             LOG.info('skip %s: %s already exists', album_dir.name, target.name)
+            prev = state.merged_covered(album_id) if (state is not None and album_id) else set()
+            covered_set = (prev if prev else set(plan['covered'])) | \
+                          {e.number for e in plan['leftovers']}
             # The movie exists, but stale episode files may still be on disk
             # (e.g. re-downloaded after an older bug). Point the episode rows at
             # the movie and, if asked, delete the leftovers so the next sync
             # does not treat them as missing and fetch the show again.
-            if state is not None and album_id:
+            if state is not None and album_id and not dry_run:
                 try:
                     # The movie name is authoritative: a leftover folder may
                     # hold only a few episodes of a much longer merged movie.
-                    covered = max(len(episodes), episode_count_from_name(target.stem))
                     movie_bytes = int(target.stat().st_size)
-                    state.mark_merge(album_id, str(target), covered, movie_bytes)
-                    share = movie_bytes // max(1, covered)
-                    for ep in episodes:
+                    covered = max(covered_set) if covered_set else plan['n']
+                    state.mark_merge(album_id, str(target), covered, movie_bytes,
+                                     covered_episodes=sorted(covered_set) if covered_set else None)
+                    share = movie_bytes // max(1, len(covered_set) or covered)
+                    for ep in plan['leftovers']:
                         try:
                             state.mark_episode(album_id, ep.number, str(target),
                                                'done', share)
@@ -150,27 +210,46 @@ def merge_library(root: Path, *, delete_episodes: bool = True,
                 except OSError as exc:
                     LOG.warning('cannot move poster for %s: %s', album_dir.name, exc)
             if delete_episodes and not dry_run:
-                for episode in episodes:
+                for episode in plan['leftovers']:
                     try:
                         episode.path.unlink()
                         episode.path.with_suffix('.nfo').unlink(missing_ok=True)
                     except OSError as exc:
                         LOG.warning('cannot delete %s: %s', episode.path, exc)
-                _prune(album_dir)
+                if plan['deferred']:
+                    LOG.warning('%s: 分集 %s 在电影集数之外且不连续，已保留',
+                                album_dir.name,
+                                sorted(e.number for e in plan['deferred']))
+                else:
+                    _prune(album_dir)
             continue
 
         if dry_run:
             result['details'].append({
                 'dir': str(album_dir), 'status': 'would-merge',
-                'episodes': len(episodes), 'target': str(target)})
+                'episodes': len(plan['sources']), 'target': str(target)})
             LOG.info('[dry-run] would merge %d episode(s) of %s -> %s',
-                     len(episodes), album_dir.name, target.name)
+                     len(plan['sources']), album_dir.name, target.name)
             continue
 
-        LOG.info('merging %d episode(s) of %s -> %s',
-                 len(episodes), album_dir.name, target.name)
+        inputs: list[Path] = ([plan['prefix']] if plan['prefix'] is not None else []) + \
+                             [e.path for e in plan['sources']]
+        covered_set = set(plan['covered'])
+        if mode == 'incremental':
+            # Prefer the exact set recorded in state: a movie built with an
+            # omitted episode (hole) must not gain that episode in its ledger.
+            prev = state.merged_covered(album_id) if (state is not None and album_id) else set()
+            if prev:
+                covered_set = prev | {e.number for e in plan['sources']}
+        n_total = max(covered_set) if covered_set else plan['n']
+        if n_total != plan['n']:
+            from .core import movie_target
+            _dir, target = movie_target(title, n_total, album_dir.parent)
+
+        LOG.info('merging %d file(s) of %s -> %s',
+                 len(inputs), album_dir.name, target.name)
         try:
-            info = merge_videos([e.path for e in episodes], target)
+            info = merge_videos(inputs, target)
         except Exception as exc:
             result['failed'] += 1
             result['details'].append({'dir': str(album_dir), 'status': 'failed',
@@ -178,39 +257,46 @@ def merge_library(root: Path, *, delete_episodes: bool = True,
             LOG.error('merge failed for %s: %s', album_dir.name, exc)
             continue
 
-        _write_sidecars(album_dir, target, title, album_id, len(episodes), info)
+        _write_sidecars(album_dir, target, title, album_id, n_total, info)
         prune_stale_movie_folders(target.parent.parent, title, target.parent,
                                   dry_run=dry_run)
         if state is not None and album_id:
             try:
-                covered = max(len(episodes), episode_count_from_name(target.stem))
                 movie_bytes = int((info or {}).get('size', 0))
-                state.mark_merge(album_id, str(target), covered, movie_bytes)
-                # Repoint episode records to the merged movie so future syncs do
-                # not treat the (now-deleted) episodes as missing and re-download.
-                share = movie_bytes // max(1, covered)
-                for ep in episodes:
-                    try:
-                        state.mark_episode(album_id, ep.number, str(target),
-                                           'done', share)
-                    except Exception:
-                        pass
+                state.mark_merge(album_id, str(target), n_total, movie_bytes,
+                                 covered_episodes=sorted(covered_set) if covered_set else None)
+                # Repoint every episode record that is now inside the movie so
+                # future syncs do not treat the episodes as missing and
+                # re-download them.
+                share = movie_bytes // max(1, len(covered_set) or n_total)
+                for rec in state.episode_rows(album_id):
+                    if int(rec['episode']) in covered_set:
+                        try:
+                            state.mark_episode(album_id, rec['episode'], str(target),
+                                               'done', share)
+                        except Exception:
+                            pass
             except Exception as exc:
                 LOG.debug('cannot record merge for %s: %s', album_id, exc)
         result['merged'] += 1
 
         if delete_episodes:
-            for episode in episodes:
+            for episode in plan['leftovers'] + plan['sources']:
                 try:
                     episode.path.unlink()
                     episode.path.with_suffix('.nfo').unlink(missing_ok=True)
                 except OSError as exc:
                     LOG.warning('cannot delete %s: %s', episode.path, exc)
-            _prune(album_dir)
+            if plan['deferred']:
+                LOG.warning('%s: 分集 %s 在合并集数之外且不连续，已保留',
+                            album_dir.name,
+                            sorted(e.number for e in plan['deferred']))
+            else:
+                _prune(album_dir)
 
         result['details'].append({'dir': str(album_dir), 'status': 'merged',
-                                  'episodes': len(episodes), 'target': str(target)})
-        LOG.info('merged %s (%d 集, %.1f MB)', target.name, len(episodes),
+                                  'episodes': len(plan['sources']), 'target': str(target)})
+        LOG.info('merged %s (%d 集, %.1f MB)', target.name, n_total,
                  (info.get('size') or 0) / 1024 / 1024)
     return result
 
@@ -310,21 +396,30 @@ def repair_merge_counts(state, *, dry_run: bool = False) -> int:
             size_want = movie.stat().st_size if movie.is_file() else 0
         except OSError:
             size_want = 0
-        count_ok = want <= 0 or want == have
+        covered = state.merged_covered(row['album_id'], row)
+        if covered:
+            # The highest episode actually inside the movie is the authoritative
+            # count; the name may have been derived from a count that ignored
+            # gaps (an omitted failed episode number).
+            target_count = max(covered)
+            count_ok = target_count == have
+        else:
+            target_count = want if want > 0 else have
+            count_ok = want <= 0 or want == have
         size_ok = not size_want or size_want == size_have
         # A relocation must be persisted even when count and size already agree:
         # otherwise the corrected path is recomputed and thrown away every run,
         # leaving the row pointing at a file that no longer exists.
         if count_ok and size_ok and relocated is None:
             continue
-        target_count = want if want > 0 else have
         if dry_run:
             LOG.info('[dry-run] would fix merge row %s: episodes %s -> %s, size %s -> %s',
                      row.get('title'), have, target_count, size_have, size_want)
             fixed += 1
             continue
         try:
-            state.mark_merge(row['album_id'], path, target_count, size_want)
+            state.mark_merge(row['album_id'], path, target_count, size_want,
+                             covered_episodes=sorted(covered) if covered else None)
             fixed += 1
             LOG.info('fixed merge row %s: episodes %s -> %s, size %s -> %s',
                      row.get('title'), have, target_count, size_have, size_want)
@@ -677,24 +772,14 @@ def preview_library(root: Path) -> dict:
         if not episodes:
             continue
         title, _ = _read_title(album_dir)
-        from .core import movie_target
-        # Reuse a longer existing movie instead of merging a handful of leftover
-        # episodes into a shorter one: that used to replace a complete (全5集)
-        # file with a (全2集) rebuilt from the leftovers, silently losing data.
-        covered_movie = find_existing_movie(album_dir.parent, title)
-        if covered_movie is not None:
-            covered = episode_count_from_name(covered_movie.stem)
-            if covered >= len(episodes):
-                _dir, target = movie_target(title, covered, album_dir.parent)
-            else:
-                _dir, target = movie_target(title, len(episodes), album_dir.parent)
-        else:
-            _dir, target = movie_target(title, len(episodes), album_dir.parent)
-        if target.is_file():
+        plan = _plan_merge(album_dir, title, episodes)
+        if plan['mode'] == 'leftovers':
             already += 1
             continue
+        if plan['mode'] == 'waiting':
+            continue
         pending += 1
-        total_episodes += len(episodes)
+        total_episodes += len(plan['sources'])
     return {'albums': len(album_dirs), 'episodes': total_episodes,
             'pending': pending, 'merged': already}
 

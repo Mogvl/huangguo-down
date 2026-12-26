@@ -71,7 +71,11 @@ def scan_existing(root: Path, state: StateDB,
 
             if not episodes:
                 LOG.debug('album=%s title=%s has no episode files', album_id, title)
-                state.upsert_album(album_id, category_name, title, 0, ended,
+                # Keep the episode count we already know about: a folder left
+                # behind without episode files (e.g. an old TV layout next to a
+                # merged movie) must not reset a known count to 0.
+                known = int(existing['episode_count']) if existing else 0
+                state.upsert_album(album_id, category_name, title, known, ended,
                                    str(album_dir))
                 continue
 

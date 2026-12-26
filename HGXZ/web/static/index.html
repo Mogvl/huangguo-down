@@ -338,7 +338,16 @@ let ws = null, currentAlbumId = null, debounceTimer = null;
 let allLogs = [], albumCache = [];
 
 /* ---------------- helpers ---------------- */
-function esc(v){ const d = document.createElement('div'); d.textContent = v == null ? '' : String(v); return d.innerHTML; }
+function esc(v){
+  return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+/* <img> cannot send the X-HGXZ-Token header, so poster requests carry the
+   optional shared token as a query parameter instead. */
+function posterUrl(id){
+  const base = (API || '') + '/api/albums/' + id + '/poster';
+  return TOKEN ? base + '?token=' + encodeURIComponent(TOKEN) : base;
+}
 function toast(msg, isErr){
   const el = document.getElementById('toast');
   el.textContent = msg;
@@ -474,7 +483,7 @@ async function loadRecent(){
     if (!done.length) { box.innerHTML = '<div class="empty"><span class="big">📺</span>还没有完整下载的专辑</div>'; return; }
     box.innerHTML = done.map(a => `
       <div class="album-item" style="margin-bottom:8px" onclick="jumpToAlbum(${a.id})">
-        <img class="cover" loading="lazy" src="/api/albums/${a.id}/poster" alt=""
+        <img class="cover" loading="lazy" src="${posterUrl(a.id)}" alt=""
              onerror="this.outerHTML='&lt;div class=&quot;cover ph&quot;&gt;🍊&lt;/div&gt;'">
         <div class="album-main">
           <div class="album-title">${esc(a.title)}</div>
@@ -557,7 +566,7 @@ async function loadAlbums(){
       else if (complete) tag = '<span class="tag tag-done">已下全</span>';
       return `
         <div class="album-item" onclick="showDetail(${a.id})">
-          <img class="cover" loading="lazy" src="/api/albums/${a.id}/poster" alt=""
+          <img class="cover" loading="lazy" src="${posterUrl(a.id)}" alt=""
                onerror="this.outerHTML='&lt;div class=&quot;cover ph&quot;&gt;🍊&lt;/div&gt;'">
           <div class="album-main">
             <div class="album-title">${esc(a.title)}</div>
@@ -624,7 +633,7 @@ async function showDetail(albumId){
           <button class="back-btn" onclick="backToList()">← 返回列表</button>
           <div class="detail-head">
             ${a.poster_available
-              ? `<img class="detail-cover" src="/api/albums/${a.id}/poster" alt=""
+              ? `<img class="detail-cover" src="${posterUrl(a.id)}" alt=""
                      onerror="this.outerHTML='&lt;div class=&quot;detail-cover ph&quot;&gt;🍊&lt;/div&gt;'">`
               : '<div class="detail-cover ph">🍊</div>'}
             <div style="min-width:0">
@@ -682,10 +691,10 @@ document.getElementById('btn-sync').addEventListener('click', async () => {
   } catch(e) { toast('启动失败：' + e.message, true); }
 });
 document.getElementById('btn-pause').addEventListener('click', async () => {
-  const st = await api('/api/sync-paused');
-  const next = !st.paused;
-  if (next && !confirm('暂停后不会再自动下载新剧集，正在进行的同步会继续跑完。确定暂停？')) return;
   try {
+    const st = await api('/api/sync-paused');
+    const next = !st.paused;
+    if (next && !confirm('暂停后不会再自动下载新剧集，正在进行的同步会继续跑完。确定暂停？')) return;
     const r = await api('/api/sync-paused', {method: 'POST', body: {paused: next}});
     toast(r.paused ? '已暂停同步' : '已恢复同步');
     updateSync(await api('/api/sync-status'));

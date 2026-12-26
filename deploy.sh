@@ -111,7 +111,7 @@ do_up() {
     [ -n "$ip" ] || ip="<NAS的IP>"
     printf '  前端  http://%s:7731\n' "$ip"
     printf '  后端  http://%s:7732/healthz\n' "$ip"
-    printf '\n  首次启动会同步一次，日志：./deploy.sh logs\n'
+    printf '\n  打开网页点「立即同步」开始下载，日志：./deploy.sh logs\n'
 }
 
 do_status() {
@@ -146,7 +146,8 @@ do_merge() {
         die "容器未运行，先执行 $0 up"
     fi
     info "开始合并已有分集${args:+（$args）}"
-    $DC_BASE exec -T huangguo-down \
+    # compose exec takes the SERVICE name (hgxz), not the container_name.
+    $DC_BASE exec -T hgxz \
         python -m HGXZ.cli --merge-existing $args || die "合并失败，详见上方日志"
     ok "合并完成"
 }

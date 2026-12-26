@@ -33,9 +33,9 @@ _sync_lock = Lock()
 def try_acquire_sync(*, ignore_pause: bool = False) -> bool:
     """Claim the single sync slot. False means one is already running.
 
-    A paused library refuses new work so the user can stop downloads without
-    killing the container. ``ignore_pause`` is for housekeeping that must still
-    be able to run (nothing currently needs it, kept for clarity).
+    A paused library refuses new downloads so the user can stop them without
+    killing the container. ``ignore_pause`` is for local housekeeping jobs
+    (merge-existing, scan-existing) that must still run while sync is paused.
     """
     if not ignore_pause and _state_db is not None:
         try:
@@ -97,16 +97,20 @@ def poster_candidates(state_db, album_id: int) -> list[Path]:
     if mrow and mrow['path']:
         movie = Path(mrow['path'])
         out.append(movie.parent / f'{movie.stem}-poster.jpg')
-    # Fallback: scan the library root for "<title> (全N集)" folders.
+    # Fallback: scan the library root for "<title> (全N集)" folders. Use
+    # iterdir + regex instead of glob: glob treats '[' in a title as a
+    # character class, which silently missed folders.
     if directory:
+        import re
         from ..core import sanitize_filename
         lib_root = Path(directory).parent
         title = (row['title'] or '').strip()
         if title and lib_root.is_dir():
             name = sanitize_filename(title)
+            pattern = re.compile(rf'^{re.escape(name)} \(全\d+集\)$')
             try:
-                for folder in lib_root.glob(f'{name} (全*集)'):
-                    if folder.is_dir():
+                for folder in lib_root.iterdir():
+                    if folder.is_dir() and pattern.match(folder.name):
                         out.append(folder / f'{folder.name}-poster.jpg')
                         out.append(folder / 'poster.jpg')
             except OSError:
@@ -228,9 +232,9 @@ def create_app(serve_static: bool = True) -> FastAPI:
                 continue
         return JSONResponse({'error': 'not found'}, 404)
 
-    def _start_background(name: str, work):
+    def _start_background(name: str, work, *, ignore_pause: bool = False):
         """Run a blocking job once, refusing to start while another is active."""
-        if not try_acquire_sync():
+        if not try_acquire_sync(ignore_pause=ignore_pause):
             return False
 
         def _run():
@@ -296,7 +300,7 @@ def create_app(serve_static: bool = True) -> FastAPI:
                                    archiver.minimum_duration)
             LOG.info('scan existing result: %s', result)
 
-        if not _start_background('scan-existing', work):
+        if not _start_background('scan-existing', work, ignore_pause=True):
             return JSONResponse({'error': '同步正在进行中'}, 409)
         return {'status': 'started'}
 
@@ -323,7 +327,9 @@ def create_app(serve_static: bool = True) -> FastAPI:
                 k: v for k, v in result.items() if k != 'details'})
             _last_merge_result['value'] = result
 
-        if not _start_background('merge-existing', work):
+        # Merging and scanning are pure local housekeeping, so a paused sync
+        # (which only means "do not download new episodes") must not block them.
+        if not _start_background('merge-existing', work, ignore_pause=True):
             return JSONResponse({'error': '同步正在进行中，请稍后再试'}, 409)
         return {'status': 'started', 'dry_run': dry_run}
 
@@ -385,11 +391,13 @@ def create_app(serve_static: bool = True) -> FastAPI:
             return
         await websocket.accept()
         loop, q = _log_buffer.subscribe()
-        # Push whatever is already buffered so a fresh page is not blank until
-        # the next log line happens to arrive.
-        for entry in _log_buffer.recent(200):
-            await websocket.send_json(entry)
         try:
+            # Push whatever is already buffered so a fresh page is not blank
+            # until the next log line happens to arrive. Keeping this inside
+            # the try/finally guarantees the subscriber is removed even if the
+            # client disconnects mid-replay.
+            for entry in _log_buffer.recent(200):
+                await websocket.send_json(entry)
             while True:
                 try:
                     entry = await asyncio.wait_for(q.get(), timeout=30.0)

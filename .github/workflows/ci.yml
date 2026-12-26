@@ -66,6 +66,13 @@ jobs:
           print('✓ README 的 compose 示例与 docker-compose.yml 一致')
           PY
 
+      - name: 校验 docker exec 读取 heredoc 时必须带 -i
+        run: |
+          if grep -nE 'docker exec +hgxz-ci python -' .github/workflows/ci.yml; then
+            echo "❌ docker exec 不带 -i 时 heredoc 不会转发给容器内进程，整步会静默空跑"; exit 1
+          fi
+          echo "✓ 所有 docker exec python heredoc 都带 -i"
+
       - name: 校验前端引用的元素 id 都存在
         run: |
           python - <<'PY'
@@ -132,7 +139,7 @@ jobs:
 
       - name: 验证合并功能可用
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import sys; sys.path.insert(0, '/app')
           from HGXZ.cli import Archiver
           cfg = {'site': {'base_url': 'http://x', 'categories': []},
@@ -192,7 +199,7 @@ jobs:
 
       - name: 验证合并接口可用
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import sys; sys.path.insert(0, '/app')
           from pathlib import Path
           from HGXZ.merge_existing import preview_library
@@ -210,31 +217,38 @@ jobs:
 
       - name: 验证合并不受声明集数虚高影响
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import sys; sys.path.insert(0, '/app')
           from pathlib import Path
           from HGXZ.state import StateDB
           db = StateDB(Path('/tmp/mergechk.sqlite3'))
-          # 模拟：站点声明 14 集，但实际只成功下载 13 集（第14集是预告/未提供）
+          xdir = Path('/tmp/x'); xdir.mkdir(parents=True, exist_ok=True)
+          for n in range(1, 14):
+              (xdir / f's{n}.mp4').write_bytes(b'x')
+          # 模拟：站点声明 14 集，实际成功 13 集，第 14 集失败（未提供）
           db.upsert_album(9001, 'AI成人短剧', '测试剧', 14, True, '/tmp/x')
           for n in range(1, 14):
-              db.mark_episode(9001, n, f'/tmp/x/s{n}.mp4', 'done', 100)
+              db.mark_episode(9001, n, str(xdir / f's{n}.mp4'), 'done', 100)
+          db.mark_episode(9001, 14, '/tmp/x/s14.mp4', 'failed')
           ready, done, failed, pending = db.album_merge_ready(9001)
-          assert ready and done == 13 and pending == 0, (ready, done, failed, pending)
+          assert ready and done == 13 and failed == 1 and pending == 0, (ready, done, failed, pending)
           print('✓ 声明14集只下13集也判定可合并:', (ready, done, failed, pending))
-          # 有一集还在 pending（无记录）则不可合并
+          # 已有记录的范围内缺了一集（无记录）则不可合并
           db2 = StateDB(Path('/tmp/mergechk2.sqlite3'))
-          db2.upsert_album(9002, 'AI成人短剧', '测试剧2', 14, True, '/tmp/y')
-          for n in range(1, 13):
-              db2.mark_episode(9002, n, f'/tmp/y/s{n}.mp4', 'done', 100)
-          ready2, *_ = db2.album_merge_ready(9002)
-          assert not ready2, '有 pending 集不应合并'
-          print('✓ 仍有待下载集时不合并:', ready2)
+          ydir = Path('/tmp/y'); ydir.mkdir(parents=True, exist_ok=True)
+          for n in (1, 2, 4):
+              (ydir / f's{n}.mp4').write_bytes(b'x')
+          db2.upsert_album(9002, 'AI成人短剧', '测试剧2', 4, True, '/tmp/y')
+          for n in (1, 2, 4):
+              db2.mark_episode(9002, n, str(ydir / f's{n}.mp4'), 'done', 100)
+          ready2, done2, failed2, pending2 = db2.album_merge_ready(9002)
+          assert not ready2 and pending2 == 1, (ready2, done2, failed2, pending2)
+          print('✓ 仍有待下载集时不合并:', (ready2, done2, failed2, pending2))
           PY
 
       - name: 验证合并产物每部一个独立文件夹
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import sys; sys.path.insert(0, '/app')
           from pathlib import Path
           from HGXZ.merge_existing import merge_library, _migrate_legacy_flat_movies
@@ -267,7 +281,7 @@ jobs:
 
       - name: 验证合并跨设备（TMPDIR 异盘）不失败
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import subprocess, pathlib, os
           base = pathlib.Path('/tmp/xdev/短剧/跨设备剧 [huangguo-7777]')
           (base / 'Season 01').mkdir(parents=True, exist_ok=True)
@@ -290,7 +304,7 @@ jobs:
 
       - name: 验证 WebUI 封面接口在合并改名后仍可取
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import subprocess, pathlib
           from HGXZ.state import StateDB
           from HGXZ.merge_existing import merge_library
@@ -320,7 +334,7 @@ jobs:
 
       - name: 验证合并后不会重复下载
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import subprocess, pathlib, sqlite3, os
           from HGXZ.state import StateDB
           from HGXZ.merge_existing import merge_library
@@ -337,7 +351,7 @@ jobs:
           # 合并后分集应被删、episode path 指向合并电影
           assert not (base/'重下剧.S01E01.mp4').exists(), '分集未删'
           rows = st.episode_rows(321)
-          assert all(Path(r['path']).exists() for r in rows), 'episode path 未指向合并文件'
+          assert all(pathlib.Path(r['path']).exists() for r in rows), 'episode path 未指向合并文件'
           # 模拟 sync_album 的 pending 计算
           pending = [n for n in range(1,3) if not st.episode_done(321,n)]
           assert pending == [], f'合并后仍被认为待下载: {pending}'
@@ -347,7 +361,7 @@ jobs:
 
       - name: 验证已合并剧的残留分集被清理
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import subprocess, pathlib
           from HGXZ.state import StateDB
           from HGXZ.merge_existing import merge_library
@@ -373,7 +387,7 @@ jobs:
 
       - name: 验证 skip 分支不丢封面 + 补抓已合并封面
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import subprocess, pathlib
           from HGXZ.state import StateDB
           from HGXZ.merge_existing import merge_library
@@ -414,7 +428,7 @@ jobs:
 
       - name: 验证 merges 表缺失时封面仍可显示
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import subprocess, pathlib
           from HGXZ.state import StateDB
           from HGXZ.web.app import poster_candidates
@@ -435,7 +449,7 @@ jobs:
 
       - name: 验证已合并剧不重建目录、不重复下载
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import subprocess, pathlib
           from HGXZ.state import StateDB
           from HGXZ.core import Album
@@ -472,7 +486,7 @@ jobs:
 
       - name: 验证 DAEMON=1 时子命令不被 daemon 抢走
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import os, subprocess, pathlib
           # 容器里 DAEMON=1，子命令必须优先，不能去绑 7731/7732
           env = dict(os.environ, DAEMON='1')
@@ -487,7 +501,7 @@ jobs:
 
       - name: 验证增量合并遗留的多集数文件夹被清理
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import subprocess, pathlib
           from HGXZ.state import StateDB
           from HGXZ.merge_existing import cleanup_merged, merge_library
@@ -521,7 +535,7 @@ jobs:
 
       - name: 验证合并集数修复与残缺分集不覆盖完整电影
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import subprocess, pathlib
           from HGXZ.state import StateDB
           from HGXZ.merge_existing import (merge_library, repair_merge_counts,
@@ -559,7 +573,7 @@ jobs:
 
       - name: 验证合并后已下载容量不丢失
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import subprocess, pathlib
           from HGXZ.state import StateDB
           from HGXZ.merge_existing import merge_library, repair_merge_counts
@@ -595,7 +609,7 @@ jobs:
 
       - name: 验证老平铺路径被迁移回写且容量正确
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import subprocess, pathlib
           from HGXZ.state import StateDB
           from HGXZ.merge_existing import repair_merge_counts
@@ -622,7 +636,7 @@ jobs:
 
       - name: 验证路径搬移在集数与大小已正确时也会回写
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import subprocess, pathlib
           from HGXZ.state import StateDB
           from HGXZ.merge_existing import repair_merge_counts
@@ -647,7 +661,7 @@ jobs:
 
       - name: 验证同步暂停开关
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import pathlib
           from HGXZ.state import StateDB
           from HGXZ.web.app import try_acquire_sync, release_sync, set_shared_state, _sync_status
@@ -672,7 +686,7 @@ jobs:
 
       - name: 验证站点分类名与配置名不一致时不跳过
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import pathlib
           from HGXZ.core import Album
           from HGXZ.cli import Archiver
@@ -704,7 +718,7 @@ jobs:
 
       - name: 验证列表页解析兜底
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           from HGXZ.core import parse_category_panel
           # 正常面板
           assert parse_category_panel('<div data-channel-panel="latest" data-panel-total="9"><a href="/video/1/">x</a><a href="/detail/2/">y</a></div>') == ([1,2], 9)
@@ -721,7 +735,7 @@ jobs:
 
       - name: 验证登录会话与进度日志
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import pathlib, os
           from HGXZ.site import HuangguoClient
           from HGXZ.cli import apply_env_overrides
@@ -760,7 +774,7 @@ jobs:
 
       - name: 验证播放握手与 CDN 头透传
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import json, pathlib
           from unittest import mock
           from HGXZ.site import HuangguoClient
@@ -804,7 +818,7 @@ jobs:
 
       - name: 验证已合并剧跳过详情页但不漏新集
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import subprocess, pathlib
           from HGXZ.state import StateDB
           from HGXZ.cli import Archiver
@@ -840,7 +854,7 @@ jobs:
 
       - name: 验证混合参数合并后音画仍然同步
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import re, subprocess, pathlib
           from HGXZ.download import merge_videos
 
@@ -893,7 +907,7 @@ jobs:
 
       - name: 验证 reset_album 清记录保留专辑
         run: |
-          docker exec hgxz-ci python - <<'PY'
+          docker exec -i hgxz-ci python - <<'PY'
           import pathlib
           from HGXZ.state import StateDB
           st = StateDB(pathlib.Path('/tmp/reset/s.sqlite3'))
@@ -912,8 +926,8 @@ jobs:
 
       - name: 验证 audit-merge 能找出拼接损坏的文件
         run: |
-          docker exec hgxz-ci python - <<'PY'
-          import subprocess, pathlib
+          docker exec -i hgxz-ci python - <<'PY'
+          import shutil, subprocess, pathlib
           from HGXZ.state import StateDB
           from HGXZ.merge_existing import audit_merged
 
@@ -954,6 +968,292 @@ jobs:
           assert ids == [1], f'应只标记坏剧: {result}'
           assert any('分辨率' in r for r in result['suspicious'][0]['reasons'])
           print('OK 审计只标记拼接损坏的文件')
+          st.close()
+          PY
+
+      - name: 验证已合并剧强制同步不会损坏电影
+        run: |
+          docker exec -i hgxz-ci python - <<'PY'
+          import pathlib
+          from HGXZ.state import StateDB
+          from HGXZ.cli import Archiver
+          import HGXZ.cli as C
+          root = pathlib.Path('/tmp/forcesync/AI成人短剧')
+          mdir = root/'强制剧 (全2集)'; mdir.mkdir(parents=True, exist_ok=True)
+          movie = mdir/'强制剧 (全2集).mp4'
+          movie.write_bytes(b'ORIGINAL-MOVIE-BYTES')
+          (mdir/'强制剧 (全2集).nfo').write_text('<movie/>')
+          db = StateDB(pathlib.Path('/tmp/forcesync/s.sqlite3'))
+          db.upsert_album(1,'AI成人短剧','强制剧',2,True,str(root/'强制剧 [huangguo-1]'))
+          for n in (1,2):
+              db.mark_episode(1,n,str(movie),'done',100)
+          db.mark_merge(1, str(movie), 2, len(b'ORIGINAL-MOVIE-BYTES'), covered_episodes=[1,2])
+          db.close()
+          cfg = {'site':{'base_url':'http://127.0.0.1:1','categories':[{'name':'AI成人短剧','path':'/x/','library':'AI成人短剧'}]},
+                 'download':{'root':'/tmp/forcesync','minimum_duration':1},
+                 'merge':{'enabled':True,'delete_episodes':True,'only_when_complete':False},
+                 'state':{'database':'/tmp/forcesync/s.sqlite3'},'log':{'directory':''}}
+          a = Archiver(cfg)
+          class FakeClient:
+              base_url = 'http://127.0.0.1:1'
+              def get_text(self, p):
+                  return ('<html><body data-history=\'{"title":"强制剧","episode":"全2集","cat":"AI成人短剧"}\'>'
+                          '<i data-ep-id="1"></i><i data-ep-id="2"></i></body></html>')
+              def cover_url(self, i): raise RuntimeError('should not fetch cover')
+              def play_url(self, *a): raise AssertionError('unexpected re-download')
+          a.client = FakeClient()
+          def boom(*args, **kw): raise AssertionError('merge_videos must not run')
+          C.merge_videos = boom
+          r = a.sync_album(1, cfg['site']['categories'][0], force=True)
+          assert r.get('reason') == 'already-merged', r
+          assert movie.read_bytes() == b'ORIGINAL-MOVIE-BYTES', '已合并电影被改动/删除'
+          assert not (root/'强制剧 [huangguo-1]').exists(), 'TV 目录被重建'
+          print('✓ 强制同步已合并剧不再拼接/删除电影')
+          a.state.close()
+          PY
+
+      - name: 验证合并账本对缺口、失败集和过期复查的处理
+        run: |
+          docker exec -i hgxz-ci python - <<'PY'
+          import pathlib
+          from datetime import datetime, timezone, timedelta
+          from HGXZ.state import StateDB
+          from HGXZ.cli import Archiver
+          tmp = pathlib.Path('/tmp/ledger'); tmp.mkdir(parents=True, exist_ok=True)
+          movie = tmp/'账本剧 (全4集)/账本剧 (全4集).mp4'
+          movie.parent.mkdir(parents=True, exist_ok=True)
+          movie.write_bytes(b'MOVIE')
+          st = StateDB(tmp/'s.sqlite3')
+          st.upsert_album(1,'AI成人短剧','账本剧',4,True,str(tmp/'账本剧 [huangguo-1]'))
+          for n in (1,3,4):
+              st.mark_episode(1,n,str(movie),'done',10)
+          st.mark_episode(1,2,str(tmp/'missing.S01E02.mp4'),'failed')
+          st.mark_merge(1, str(movie), 4, 5, covered_episodes=[1,3,4])
+          # 失败集 2 不在合并范围内：必须仍判为未下载，重置失败后也要能重试
+          assert st.episode_done(1,2) is False, '失败集被合并范围遮罩'
+          assert st.episode_done(1,1) and st.episode_done(1,3) and st.episode_done(1,4)
+          assert st.episode_done(1,5) is False
+          assert st.merged_covered(1) == {1,3,4}
+          st.reset_failed(1)
+          assert st.episode_done(1,2) is False, 'reset_failed 后仍被遮罩'
+          # 旧数据（无 covered_episodes 列值）：从指向电影的记录恢复，缺失则用 1..N
+          legacy = StateDB(tmp/'legacy.sqlite3')
+          legacy.upsert_album(2,'AI成人短剧','旧账本剧',2,True,str(tmp/'旧 [huangguo-2]'))
+          legacy.mark_merge(2, '/tmp/nonexistent-movie.mp4', 2, 100)
+          assert legacy.merged_covered(2) == {1,2}
+          legacy.close()
+          st.close()
+          cfg = {'site':{'base_url':'http://127.0.0.1:1','categories':[{'name':'AI成人短剧','path':'/x/','library':'AI成人短剧'}]},
+                 'download':{'root':'/tmp/ledger','minimum_duration':1,'recheck_days':7},
+                 'merge':{'enabled':True},'state':{'database':'/tmp/ledger/s.sqlite3'},'log':{'directory':''}}
+          a = Archiver(cfg)
+          a.state.mark_episode(1,2,str(tmp/'missing.S01E02.mp4'),'failed')
+          assert a._merged_and_intact(1) is True, '新鲜且集数齐全时应跳过详情页'
+          old = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+          a.state.conn.execute('UPDATE albums SET last_checked_at=? WHERE id=1', (old,))
+          a.state.conn.commit()
+          assert a._merged_and_intact(1) is False, '超过 recheck_days 后应重新检查以发现新集'
+          print('✓ 合并账本：缺口/失败集/重置/过期复查全部正确')
+          a.state.close()
+          PY
+
+      - name: 验证缺口合并后新增集增量时不重复拼接旧电影
+        run: |
+          docker exec -i hgxz-ci python - <<'PY'
+          import subprocess, pathlib
+          from unittest import mock
+          from HGXZ.state import StateDB
+          from HGXZ.cli import Archiver
+          import HGXZ.cli as C
+          from HGXZ.download import probe_media
+
+          lib = pathlib.Path('/tmp/gapnew/AI成人短剧')
+          old_dir = lib/'缺口剧 (全3集)'; old_dir.mkdir(parents=True, exist_ok=True)
+          old_movie = old_dir/'缺口剧 (全3集).mp4'
+          subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y','-f','lavfi','-i','testsrc=size=160x120:rate=10:duration=3','-f','lavfi','-i','sine=frequency=400:duration=3','-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac','-shortest',str(old_movie)], check=True)
+          (old_dir/'缺口剧 (全3集).nfo').write_text('<movie/>')
+          db = StateDB(pathlib.Path('/tmp/gapnew/s.sqlite3'))
+          album_dir = lib/'缺口剧 [huangguo-1]'
+          db.upsert_album(1,'AI成人短剧','缺口剧',4,False,str(album_dir))
+          for n in (1,3,4):
+              db.mark_episode(1,n,str(old_movie),'done',10)
+          db.mark_episode(1,2,str(album_dir/'Season 01'/'缺口剧.S01E02.mp4'),'failed')
+          # 旧代码留下的账本：计数字段=3、无 covered_episodes
+          db.mark_merge(1, str(old_movie), 3, old_movie.stat().st_size)
+          db.close()
+          cfg = {'site':{'base_url':'http://127.0.0.1:1','categories':[{'name':'AI成人短剧','path':'/x/','library':'AI成人短剧'}]},
+                 'download':{'root':'/tmp/gapnew','minimum_duration':1,'retries':1,'failure_cooldown_hours':24},
+                 'merge':{'enabled':True,'delete_episodes':True,'only_when_complete':False},
+                 'state':{'database':'/tmp/gapnew/s.sqlite3'},'log':{'directory':''}}
+          a = Archiver(cfg)
+          class FakeClient:
+              base_url = 'http://127.0.0.1:1'
+              def get_text(self, p):
+                  return ('<html><body data-history=\'{"title":"缺口剧","episode":"更新至5集","cat":"AI成人短剧"}\'>'
+                          + ''.join(f'<i data-ep-id="{i}"></i>' for i in range(1,6)) + '</body></html>')
+              def cover_url(self, i): raise RuntimeError('no cover')
+              def play_url(self, aid, ep): return f'http://cdn/ep{ep}.m3u8'
+              def get_bytes(self, u): raise AssertionError('no cover bytes')
+          a.client = FakeClient()
+          def fake_dl(url, dest, referer, min_dur, timeout=None, headers=None):
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y','-f','lavfi','-i','testsrc=size=160x120:rate=10:duration=1','-f','lavfi','-i','sine=frequency=400:duration=1','-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac','-shortest',str(dest)], check=True)
+              return probe_media(dest)
+          with mock.patch.object(C, 'download_hls', fake_dl), mock.patch.object(C.time, 'sleep', lambda s: None):
+              a.sync_album(1, cfg['site']['categories'][0])
+          new_movie = lib/'缺口剧 (全5集)'/'缺口剧 (全5集).mp4'
+          assert new_movie.is_file(), '未生成增量后的电影'
+          dur = probe_media(new_movie)['duration']
+          assert 3.6 < dur < 4.6, f'旧电影被重复拼接? 时长 {dur}'
+          assert not old_dir.exists(), '旧电影文件夹未清理'
+          assert a.state.merged_covered(1) == {1,3,4,5}, a.state.merged_covered(1)
+          assert a.state.episode_done(1,2) is False, '失败集 2 不应被遮罩'
+          print('✓ 缺口合并后新增集增量正常，时长', round(dur,2))
+          a.state.close()
+          PY
+
+      - name: 验证 merge-existing 对缺口电影增量合并保持账本准确
+        run: |
+          docker exec -i hgxz-ci python - <<'PY'
+          import subprocess, pathlib
+          from HGXZ.state import StateDB
+          from HGXZ.merge_existing import merge_library
+          from HGXZ.download import probe_media
+          lib = pathlib.Path('/tmp/gaplib/短剧')
+          old_dir = lib/'缺口图书 (全4集)'; old_dir.mkdir(parents=True, exist_ok=True)
+          old_movie = old_dir/'缺口图书 (全4集).mp4'
+          subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y','-f','lavfi','-i','testsrc=size=160x120:rate=10:duration=4','-f','lavfi','-i','sine=frequency=400:duration=4','-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac','-shortest',str(old_movie)], check=True)
+          (old_dir/'缺口图书 (全4集).nfo').write_text('<movie/>')
+          sd = lib/'缺口图书 [huangguo-1]'/'Season 01'; sd.mkdir(parents=True, exist_ok=True)
+          ep5 = sd/'缺口图书.S01E05.mp4'
+          subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y','-f','lavfi','-i','testsrc=size=160x120:rate=10:duration=1','-f','lavfi','-i','sine=frequency=400:duration=1','-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac','-shortest',str(ep5)], check=True)
+          st = StateDB(pathlib.Path('/tmp/gaplib/s.sqlite3'))
+          st.upsert_album(1,'短剧','缺口图书',4,True,str(lib/'缺口图书 [huangguo-1]'))
+          for n in (1,3,4):
+              st.mark_episode(1,n,str(old_movie),'done',10)
+          st.mark_episode(1,5,str(ep5),'done',10)
+          st.mark_merge(1, str(old_movie), 4, old_movie.stat().st_size, covered_episodes=[1,3,4])
+          r = merge_library(pathlib.Path('/tmp/gaplib'), delete_episodes=True, state=st)
+          assert r['merged'] == 1, r
+          new_movie = lib/'缺口图书 (全5集)'/'缺口图书 (全5集).mp4'
+          assert new_movie.is_file(), '未生成增量电影'
+          dur = probe_media(new_movie)['duration']
+          assert 4.5 < dur < 5.6, f'旧电影被重复拼接? 时长 {dur}'
+          assert not old_dir.exists(), '旧电影文件夹未清理'
+          assert st.merged_covered(1) == {1,3,4,5}, st.merged_covered(1)
+          assert st.episode_done(1,2) is False, '缺口集 2 不应被账本遮罩'
+          print('✓ merge-existing 缺口电影增量合并账本准确，时长', round(dur,2))
+          st.close()
+          PY
+
+      - name: 验证合并后新集失败不残留 TV 目录
+        run: |
+          docker exec -i hgxz-ci python - <<'PY'
+          import pathlib
+          from unittest import mock
+          from HGXZ.state import StateDB
+          from HGXZ.cli import Archiver
+          import HGXZ.cli as C
+          root = pathlib.Path('/tmp/failnew/AI成人短剧')
+          mdir = root/'失败新集剧 (全2集)'; mdir.mkdir(parents=True, exist_ok=True)
+          movie = mdir/'失败新集剧 (全2集).mp4'; movie.write_bytes(b'MOVIE')
+          (mdir/'失败新集剧 (全2集).nfo').write_text('<movie/>')
+          db = StateDB(pathlib.Path('/tmp/failnew/s.sqlite3'))
+          db.upsert_album(1,'AI成人短剧','失败新集剧',2,True,str(root/'失败新集剧 [huangguo-1]'))
+          for n in (1,2):
+              db.mark_episode(1,n,str(movie),'done',10)
+          db.mark_merge(1, str(movie), 2, 5, covered_episodes=[1,2])
+          db.close()
+          cfg = {'site':{'base_url':'http://127.0.0.1:1','categories':[{'name':'AI成人短剧','path':'/x/','library':'AI成人短剧'}]},
+                 'download':{'root':'/tmp/failnew','minimum_duration':1,'retries':1,'failure_cooldown_hours':24},
+                 'merge':{'enabled':True,'delete_episodes':True,'only_when_complete':False},
+                 'state':{'database':'/tmp/failnew/s.sqlite3'},'log':{'directory':''}}
+          a = Archiver(cfg)
+          calls = {'cover': 0}
+          class FakeClient:
+              base_url = 'http://127.0.0.1:1'
+              def get_text(self, p):
+                  return ('<html><body data-history=\'{"title":"失败新集剧","episode":"更新至3集","cat":"AI成人短剧"}\'>'
+                          '<i data-ep-id="1"></i><i data-ep-id="2"></i><i data-ep-id="3"></i></body></html>')
+              def cover_url(self, i):
+                  calls['cover'] += 1
+                  raise RuntimeError('no cover')
+              def play_url(self, aid, ep):
+                  raise RuntimeError('empty video_url')
+          a.client = FakeClient()
+          with mock.patch.object(C.time, 'sleep', lambda s: None):
+              r1 = a.sync_album(1, cfg['site']['categories'][0])
+          assert r1.get('failed_episodes') == [3], r1
+          assert not (root/'失败新集剧 [huangguo-1]').exists(), '下载失败后残留 TV 目录'
+          assert movie.read_bytes() == b'MOVIE'
+          calls['cover'] = 0
+          with mock.patch.object(C.time, 'sleep', lambda s: None):
+              r2 = a.sync_album(1, cfg['site']['categories'][0])
+          assert r2.get('reason') == 'already-merged', r2
+          assert calls['cover'] == 0, '冷却期内不应重建目录/重抓封面'
+          assert not (root/'失败新集剧 [huangguo-1]').exists()
+          print('✓ 合并后新集失败不留空 TV 目录、不重抓封面')
+          a.state.close()
+          PY
+
+      - name: 验证暂停同步不拦本地合并和扫描
+        run: |
+          docker exec -i hgxz-ci python - <<'PY'
+          import pathlib
+          from HGXZ.state import StateDB
+          from HGXZ.web import app as webapp
+          st = StateDB(pathlib.Path('/tmp/pausechk/s.sqlite3'))
+          st.set_sync_paused(True)
+          webapp.set_shared_state(st, None, [])
+          assert webapp.try_acquire_sync() is False, '暂停时普通同步应被拒绝'
+          assert webapp.try_acquire_sync(ignore_pause=True) is True, '暂停时本地合并/扫描应放行'
+          webapp.release_sync()
+          st.set_sync_paused(False)
+          print('✓ 暂停同步时本地任务可执行')
+          st.close()
+          PY
+
+      - name: 验证 WebUI 封面 URL 带令牌且方括号标题可定位
+        run: |
+          docker exec -i hgxz-ci python - <<'PY'
+          import pathlib
+          from HGXZ.state import StateDB
+          from HGXZ.web.app import poster_candidates
+          html = open('/app/HGXZ/web/static/index.html', encoding='utf-8').read()
+          assert 'function posterUrl' in html and '?token=' in html
+          assert '/api/albums/${a.id}/poster"' not in html, '仍有不带 token 的封面地址'
+          root = pathlib.Path('/tmp/posterbrk/短剧')
+          title = '【测试】[特别篇]'
+          folder = root/f'{title} (全1集)'; folder.mkdir(parents=True, exist_ok=True)
+          poster = folder/f'{folder.name}-poster.jpg'; poster.write_bytes(b'x')
+          st = StateDB(pathlib.Path('/tmp/posterbrk/s.sqlite3'))
+          st.upsert_album(5,'短剧',title,1,True,str(root/f'{title} [huangguo-5]'))
+          cands = poster_candidates(st, 5)
+          assert any(c == poster for c in cands), cands
+          print('✓ 封面 URL 带 token，含方括号标题可定位封面')
+          st.close()
+          PY
+
+      - name: 验证 merge dry-run 零副作用
+        run: |
+          docker exec -i hgxz-ci python - <<'PY'
+          import pathlib
+          from HGXZ.state import StateDB
+          from HGXZ.merge_existing import merge_library
+          root = pathlib.Path('/tmp/drypure')
+          (root/'短剧'/'干跑剧 [huangguo-6]'/'Season 01').mkdir(parents=True, exist_ok=True)
+          for i in (1,2):
+              (root/'短剧'/'干跑剧 [huangguo-6]'/'Season 01'/f'干跑剧.S01E0{i}.mp4').write_bytes(b'x')
+          (root/'短剧'/'老电影 (全1集).mp4').write_bytes(b'x')
+          st = StateDB(pathlib.Path('/tmp/drypure/s.sqlite3'))
+          st.upsert_album(6,'短剧','干跑剧',2,True,str(root/'短剧'/'干跑剧 [huangguo-6]'))
+          before = sorted(str(p.relative_to(root)) for p in root.rglob('*'))
+          r = merge_library(root, dry_run=True, state=st)
+          after = sorted(str(p.relative_to(root)) for p in root.rglob('*'))
+          assert before == after, 'dry-run 改动了文件'
+          assert st.merge_row(6) is None, 'dry-run 写了数据库'
+          assert any(d['status'] == 'would-merge' for d in r['details']), r
+          print('✓ merge dry-run 零副作用')
           st.close()
           PY
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import sqlite3
 from datetime import datetime, timezone
 import threading
@@ -32,7 +33,8 @@ class StateDB:
           path TEXT NOT NULL,
           merged_episodes INTEGER NOT NULL DEFAULT 0,
           size_bytes INTEGER NOT NULL DEFAULT 0,
-          updated_at TEXT NOT NULL
+          updated_at TEXT NOT NULL,
+          covered_episodes TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS episodes (
           album_id INTEGER NOT NULL,
@@ -59,6 +61,13 @@ class StateDB:
         ep_cols = {row[1] for row in self.conn.execute('PRAGMA table_info(episodes)')}
         if 'size_bytes' not in ep_cols:
             self.conn.execute('ALTER TABLE episodes ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0')
+            self.conn.commit()
+        merge_cols = {row[1] for row in self.conn.execute('PRAGMA table_info(merges)')}
+        if 'covered_episodes' not in merge_cols:
+            # Exact set of episode numbers inside the merged movie (JSON list).
+            # Older rows leave it empty; merged_covered() falls back to the
+            # repointed episode rows, then to the contiguous 1..merged_episodes.
+            self.conn.execute("ALTER TABLE merges ADD COLUMN covered_episodes TEXT NOT NULL DEFAULT ''")
             self.conn.commit()
 
     @staticmethod
@@ -99,17 +108,48 @@ class StateDB:
             if row and row['status'] == 'done' and Path(row['path']).exists():
                 return True
             # A merged show keeps every episode inside a single movie file, and
-            # the per-episode files were deleted on purpose. Treat those episodes
-            # as present as long as the merged movie is still there, otherwise a
-            # sync sees the missing files and re-downloads the whole show.
+            # the per-episode files were deleted on purpose. Treat an episode as
+            # present only when the movie actually contains it: a failed
+            # episode that was omitted from the merge must stay retryable, and
+            # an episode that was never downloaded must stay pending.
             merged = self.conn.execute(
-                'SELECT path,merged_episodes FROM merges WHERE album_id=?',
-                (album_id,)).fetchone()
-            if merged and merged['path']:
-                covered = int(merged['merged_episodes'] or 0)
-                if covered >= episode and Path(merged['path']).is_file():
-                    return True
+                'SELECT * FROM merges WHERE album_id=?', (album_id,)).fetchone()
+            if merged and merged['path'] and Path(merged['path']).is_file():
+                return episode in self.merged_covered(album_id, merged)
             return False
+
+    def merged_covered(self, album_id: int, row=None) -> set[int]:
+        """Episode numbers that are actually inside the merged movie.
+
+        Current rows store the exact set in ``covered_episodes`` (there can be
+        holes when a failed episode was omitted). Rows written before that
+        column existed are reconstructed from the episode records repointed at
+        the movie, and as a last resort as the contiguous range 1..N.
+        """
+        with self._lock:
+            if row is None:
+                row = self.conn.execute(
+                    'SELECT * FROM merges WHERE album_id=?', (album_id,)).fetchone()
+            if not row:
+                return set()
+            try:
+                raw = row['covered_episodes'] or ''
+            except (IndexError, KeyError):
+                raw = ''
+            if raw:
+                try:
+                    return {int(v) for v in json.loads(raw) if int(v) > 0}
+                except (ValueError, TypeError):
+                    pass
+            path = row['path'] or ''
+            if path:
+                rows = self.conn.execute(
+                    "SELECT episode FROM episodes WHERE album_id=? AND status='done' AND path=?",
+                    (album_id, path)).fetchall()
+                if rows:
+                    return {int(r['episode']) for r in rows}
+            count = int(row['merged_episodes'] or 0)
+            return set(range(1, count + 1)) if count > 0 else set()
 
     def episode_rows(self, album_id: int) -> list[sqlite3.Row]:
         """All episode rows for an album, used by the merge step to find which
@@ -360,20 +400,25 @@ class StateDB:
         with self._lock:
             return [dict(x) for x in self.conn.execute(
                 '''SELECT m.album_id, m.path, m.merged_episodes, m.size_bytes,
-                          a.title
+                          m.covered_episodes, a.title
                    FROM merges m LEFT JOIN albums a ON a.id = m.album_id
                    ORDER BY m.album_id''')]
 
     def mark_merge(self, album_id: int, path: str, merged_episodes: int,
-                   size_bytes: int = 0) -> None:
+                   size_bytes: int = 0, covered_episodes=None) -> None:
+        raw = ''
+        if covered_episodes is not None:
+            raw = json.dumps(sorted({int(x) for x in covered_episodes if int(x) > 0}))
         with self._lock:
             self.conn.execute('''
-              INSERT INTO merges(album_id,path,merged_episodes,size_bytes,updated_at)
-              VALUES(?,?,?,?,?)
+              INSERT INTO merges(album_id,path,merged_episodes,size_bytes,updated_at,covered_episodes)
+              VALUES(?,?,?,?,?,?)
               ON CONFLICT(album_id) DO UPDATE SET path=excluded.path,
                 merged_episodes=excluded.merged_episodes,
-                size_bytes=excluded.size_bytes, updated_at=excluded.updated_at
-            ''', (album_id, path, merged_episodes, max(0, int(size_bytes)), self._now()))
+                size_bytes=excluded.size_bytes, updated_at=excluded.updated_at,
+                covered_episodes=CASE WHEN excluded.covered_episodes != ''
+                  THEN excluded.covered_episodes ELSE merges.covered_episodes END
+            ''', (album_id, path, merged_episodes, max(0, int(size_bytes)), self._now(), raw))
             self.conn.commit()
 
     def clear_merge(self, album_id: int) -> None:

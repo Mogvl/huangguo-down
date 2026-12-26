@@ -14,7 +14,7 @@ import threading
 import time
 import re
 
-from .core import (Episode, build_episode_filename, build_movie_filename,
+from .core import (Episode, build_episode_filename,
                    parse_category_panel, parse_detail_html, sanitize_filename,
                    write_episode_nfo, write_movie_nfo, write_tvshow_nfo)
 from .download import download_hls, merge_videos, probe_media, validate_media
@@ -211,7 +211,6 @@ def drop_privileges() -> None:
     if not hasattr(os, 'setuid') or os.geteuid() != 0:
         return
     try:
-        import grp
         import pwd
         target_uid = puid if puid is not None else os.geteuid()
         target_gid = pgid if pgid is not None else os.getegid()
@@ -246,9 +245,12 @@ def describe_error(exc: Exception) -> str:
 def _is_not_found(exc: Exception) -> bool:
     """True when the failure is a plain 404, meaning "no such page"."""
     from urllib.error import HTTPError
+    from .site import SiteRequestError
+    if isinstance(exc, SiteRequestError):
+        return exc.status == 404
     if isinstance(exc, HTTPError):
         return exc.code == 404
-    return '404' in str(exc) or 'not found' in str(exc).lower()
+    return 'not found' in str(exc).lower()
 
 
 class Archiver:
@@ -374,104 +376,74 @@ class Archiver:
         _dir, _file = movie_target(album.title, episode_count, library)
         return _file
 
-    def _episode_sources(self, album_id: int, album_dir: Path,
-                         numbers: list[int] | None = None, *,
-                         upto: int | None = None, start: int = 1) -> list[Path]:
-        """Collect episode files for the requested numbers, in order.
+    def merge_album(self, album, album_dir: Path, *, force: bool = False) -> dict | None:
+        """Merge newly downloaded episodes into one movie file, incrementally.
 
-        When ``numbers`` is given (the usual path), a missing episode is simply
-        omitted -- the site often advertises more episodes than its CDN serves,
-        and we must not refuse to merge the ones we do have. When only
-        ``upto`` is given we fall back to the strict 1..upto range where any gap
-        aborts the merge, preserving the old behaviour for callers that need it.
-        """
-        if numbers is None:
-            numbers = list(range(start, (upto or 0) + 1))
-        season_dir = album_dir / 'Season 01'
-        sources: list[Path] = []
-        missing: list[int] = []
-        for number in numbers:
-            row = self.state.episode_row(album_id, number)
-            candidate = None
-            if row and row['path']:
-                p = Path(row['path'])
-                if p.is_file():
-                    candidate = p
-            if candidate is None:
-                candidate = self._find_episode_video(season_dir, number)
-            if candidate is None:
-                missing.append(number)
-            else:
-                sources.append(candidate)
-        if missing:
-            LOG.warning('album=%s merge: %d episode(s) unavailable, skipping them: %s',
-                        album_id, len(missing), missing[:10])
-        return sources
-
-    @staticmethod
-    def _merge_covered(target, album, conf) -> int:
-        """Episode count a merged movie covers (parsed from its name)."""
-        import re as _re
-        m = _re.search(r'\(全(\d+)集\)', getattr(target, 'stem', ''))
-        if m:
-            return int(m.group(1))
-        limit = album.episode_count or 0
-        max_episodes = conf.get('max_episodes')
-        if max_episodes:
-            limit = min(limit, int(max_episodes))
-        return max(1, limit)
-
-    def merge_album(self, album, album_dir: Path, limit: int, *,
-                    force: bool = False) -> dict | None:
-        """Merge episodes 1..limit into one movie file, incrementally.
-
-        Deleting the episodes after a merge would otherwise make a later
-        "new episodes appeared" sync impossible to satisfy, so the merge is
-        incremental: the existing merged file is treated as the prefix and only
-        the newly arrived episodes are appended.
+        After a merge the per-episode files are deleted and every episode row
+        inside the movie is repointed at the movie file. Only rows that still
+        point at a real episode file may become merge sources, and the movie
+        being written is never one of its own inputs or a deletion target.
+        ``covered_episodes`` records exactly which episodes the movie contains.
         """
         conf = self._merge_config()
         if not conf['enabled']:
             return None
-        if limit < 1:
-            return None
 
         row = self.state.merge_row(album.id)
-        merged_upto = int(row['merged_episodes']) if row else 0
         merged_file = Path(row['path']) if row and row['path'] else None
+        merged_exists = bool(merged_file and merged_file.is_file())
+        prev_covered = self.state.merged_covered(album.id, row) if (merged_exists and row) else set()
 
-        # Already up to date and the file still exists.
-        if (not force and merged_file and merged_file.is_file()
-                and merged_upto >= limit):
+        movie_resolved = merged_file.resolve() if merged_exists else None
+        real: dict[int, Path] = {}
+        for rec in self.state.episode_rows(album.id):
+            if rec.get('status') != 'done':
+                continue
+            path = Path(rec['path'])
+            if not path.is_file():
+                continue
+            if movie_resolved is not None and path.resolve() == movie_resolved:
+                # Already inside the merged movie; using it as a source would
+                # splice the whole film into itself once per episode.
+                continue
+            real[int(rec['episode'])] = path
+        if not real:
+            LOG.info('album=%s merge: no new episode files to merge', album.id)
             return None
 
-        # Incremental append: the old merged file becomes the first source.
         prefix: Path | None = None
-        start = 1
-        if (not force and merged_file and merged_file.is_file()
-                and 0 < merged_upto < limit):
+        if merged_exists and prev_covered:
+            top = max(prev_covered)
+            new_numbers = sorted(n for n in real if n not in prev_covered)
+            if not new_numbers:
+                return None
+            old_holes = [n for n in new_numbers if n <= top]
+            if old_holes:
+                # An episode that was omitted from the movie (failed back then)
+                # succeeded now, but it belongs inside the already-merged range
+                # and cannot be appended in episode order. Leave everything
+                # untouched and point at the repair command instead.
+                LOG.warning('album=%s merge: 第 %s 集补在已合并范围内，无法按集序追加；'
+                            '请执行 --redownload %s 重下重修',
+                            album.id, old_holes[:10], album.id)
+                return None
+            expected = list(range(top + 1, max(new_numbers) + 1))
+            if new_numbers != expected:
+                missing = [n for n in expected if n not in real]
+                LOG.info('album=%s merge deferred: 第 %s 集尚未就绪，按集序补齐后再合并',
+                         album.id, missing[:10])
+                return None
             prefix = merged_file
-            start = merged_upto + 1
-            LOG.info('album=%s incremental merge: have %d, adding %d..%d',
-                     album.id, merged_upto, start, limit)
+            covered = prev_covered | set(new_numbers)
+            sources = [real[n] for n in new_numbers]
+            LOG.info('album=%s incremental merge: have %s, adding %d..%d',
+                     album.id, sorted(prev_covered)[:10], top + 1, max(new_numbers))
+        else:
+            covered = set(real)
+            sources = [real[n] for n in sorted(real)]
 
-        # With a prefix in place, episodes 1..merged_upto are already inside
-        # the merged file and were deliberately deleted, so only look for the
-        # new range.
-        # Only merge episodes that actually succeeded this far. Failed episodes
-        # (declared but not served by the CDN) are intentionally excluded so a
-        # show with an inflated declared count still produces a movie.
-        done_numbers = [r['episode'] for r in self.state.episode_rows(album.id)
-                        if r['status'] == 'done' and Path(r['path']).exists()]
-        if not force:
-            done_numbers = [n for n in done_numbers if n > merged_upto]
-        sources = self._episode_sources(album.id, album_dir,
-                                        numbers=done_numbers, start=start)
-        if not sources:
-            LOG.info('album=%s merge: no new episode files found', album.id)
-            return None
-
-        target = self._merged_path(album, album_dir, limit)
+        n_total = max(covered)
+        target = self._merged_path(album, album_dir, n_total)
         inputs = ([prefix] if prefix is not None else []) + sources
         LOG.info('album=%s merging %d file(s) -> %s', album.id, len(inputs), target.name)
         try:
@@ -480,7 +452,7 @@ class Archiver:
             LOG.error('album=%s merge failed: %s', album.id, exc)
             return {'album_id': album.id, 'merged': False, 'error': str(exc)}
 
-        write_movie_nfo(target.with_suffix('.nfo'), album, limit,
+        write_movie_nfo(target.with_suffix('.nfo'), album, n_total,
                         info.get('duration', 0))
         # Emby looks for "<movie>-poster.jpg" next to the movie file.
         poster = album_dir / 'poster.jpg'
@@ -490,25 +462,24 @@ class Archiver:
                 shutil.move(str(poster), str(movie_poster))
             except OSError as exc:
                 LOG.warning('album=%s cannot move poster: %s', album.id, exc)
-        self.state.mark_merge(album.id, str(target), limit, info.get('size', 0))
+        self.state.mark_merge(album.id, str(target), n_total, info.get('size', 0),
+                              covered_episodes=sorted(covered))
 
-        # Point every episode record at the merged movie so episode_done() sees a
-        # live file and the next sync does NOT re-download the whole show. The
-        # individual episode files are gone (deleted below), but the merge is the
-        # single source of truth now; leaving stale paths would make sync think
-        # every episode is missing and re-fetch all of them.
+        # Point the episodes that are inside the movie at the movie file so
+        # episode_done() sees a live file and the next sync does NOT re-download
+        # them. Episodes that were NOT merged keep their own state (failed
+        # stays failed, never-downloaded stays pending).
         try:
             # Spread the movie's size over the episodes it contains, otherwise
             # the dashboard loses the whole show's bytes (they used to be
             # recorded as 0 when the rows were repointed).
-            covered = self._merge_covered(target, album, conf)
             share = 0
             try:
-                share = int(target.stat().st_size) // max(1, covered)
+                share = int(target.stat().st_size) // max(1, len(covered))
             except OSError:
                 share = 0
             for rec in self.state.episode_rows(album.id):
-                if rec.get('status') == 'done':
+                if int(rec['episode']) in covered and rec.get('status') == 'done':
                     self.state.mark_episode(album.id, rec['episode'],
                                             str(target), 'done', share)
         except Exception as exc:
@@ -540,9 +511,10 @@ class Archiver:
 
         deleted = 0
         if conf['delete_episodes']:
-            for src in inputs:
-                if src == prefix:
-                    continue
+            target_resolved = target.resolve()
+            for src in sources:
+                if src.resolve() == target_resolved:
+                    continue  # never delete the movie itself
                 try:
                     src.unlink()
                     src.with_suffix('.nfo').unlink(missing_ok=True)
@@ -556,23 +528,27 @@ class Archiver:
                 self._prune_empty_season(album_dir)
 
         LOG.info('album=%s merged -> %s (%.1f MB, 全%d集)',
-                 album.id, target.name, (info.get('size') or 0) / 1024 / 1024, limit)
+                 album.id, target.name, (info.get('size') or 0) / 1024 / 1024, n_total)
         return {'album_id': album.id, 'merged': True, 'path': str(target),
-                'episodes': limit, 'deleted': deleted}
+                'episodes': n_total, 'deleted': deleted}
 
-    @staticmethod
     @staticmethod
     def _prune_empty_season(album_dir: Path) -> None:
         """Remove the TV layout once its episodes were merged away.
 
         Leaving an empty folder with a ``tvshow.nfo`` behind makes Emby index a
         phantom show with zero episodes, so the sidecars that only make sense
-        for a TV entry are removed along with the folder.
+        for a TV entry are removed along with the folder. If any unmerged
+        episode video is still in the season folder, nothing is removed.
         """
         season_dir = album_dir / 'Season 01'
         try:
             if season_dir.is_dir():
-                for leftover in season_dir.iterdir():
+                remaining = list(season_dir.iterdir())
+                if any(p.is_file() and p.suffix.lower() in ('.mp4', '.mkv', '.ts')
+                       for p in remaining):
+                    return
+                for leftover in remaining:
                     leftover.unlink(missing_ok=True)
                 season_dir.rmdir()
             if album_dir.is_dir():
@@ -640,12 +616,13 @@ class Archiver:
         return self.root / library / f'{sanitize_filename(album.title)} [huangguo-{album.id}]'
 
     def _merged_and_intact(self, album_id: int) -> bool:
-        """True when this show is merged, intact, and cannot have new episodes.
+        """True when this show is merged, intact, and needs no recheck right now.
 
-        Skipping the detail page is only safe while the movie already covers
-        every episode the listing advertises: if the site added episodes, the
-        merged file is shorter than the show and the album must be checked so
-        the new episodes get downloaded and folded in.
+        Skipping the detail page is only safe while (a) every episode the
+        stored listing count advertises is either inside the merged movie or
+        already marked failed, and (b) the album was checked within
+        ``recheck_days`` -- otherwise episodes uploaded to the site later would
+        never be discovered.
         """
         try:
             row = self.state.merge_row(album_id)
@@ -660,13 +637,21 @@ class Archiver:
                 return False
         except OSError:
             return False
-        covered = int(row['merged_episodes'] or 0)
         declared = int((album['episode_count'] if album else 0) or 0)
-        if covered <= 0 or declared <= 0:
+        if declared <= 0:
             return False
-        # The listing page is what discover() parsed, so declared is the count
-        # currently advertised; only skip when the movie already covers it.
-        return covered >= declared
+        covered = self.state.merged_covered(album_id, row)
+        failed = {int(r['episode']) for r in self.state.episode_rows(album_id)
+                  if r.get('status') == 'failed'}
+        if any(n not in covered and n not in failed for n in range(1, declared + 1)):
+            return False
+        if not album['last_checked_at']:
+            return False
+        try:
+            age = datetime.now(timezone.utc) - datetime.fromisoformat(album['last_checked_at'])
+        except ValueError:
+            return False
+        return age.total_seconds() < self.recheck_days * 86400
 
     def _complete_and_fresh(self, album_id: int) -> bool:
         row = self.state.album_row(album_id)
@@ -755,23 +740,40 @@ class Archiver:
         # method used to unconditionally recreate 剧名 [huangguo-id]/Season 01/
         # plus tvshow.nfo on every sync, which made merged shows look duplicated
         # (one movie folder + one empty show folder) even though nothing was
-        # downloaded again. Skip entirely when there is nothing new to fetch.
+        # downloaded again. Skip when the movie is intact and there is nothing
+        # that can actually be downloaded in this run (episodes still cooling
+        # down after a failure do not count as new work).
         merged_row = self.state.merge_row(album.id)
         merged_file = Path(merged_row['path']) if merged_row and merged_row['path'] else None
-        if (not force and not metadata_only and not pending
-                and merged_file is not None and merged_file.is_file()):
+
+        def _cooling_down(number: int) -> bool:
+            if force:
+                return False
+            failed_at = self.state.episode_failed_at(album.id, number)
+            if not failed_at:
+                return False
+            try:
+                age = datetime.now(timezone.utc) - datetime.fromisoformat(failed_at)
+            except ValueError:
+                return False
+            return age.total_seconds() < self.failure_cooldown_hours * 3600
+
+        active_pending = [n for n in pending if not _cooling_down(n)]
+        if (not metadata_only and merged_file is not None and merged_file.is_file()
+                and not active_pending):
             LOG.info('album=%s [%s] 已合并且无新增集, 跳过', album.id, album.title)
             return {'album_id': album.id, 'skipped': True,
                     'reason': 'already-merged', 'path': str(merged_file)}
 
         season_dir = album_dir / 'Season 01'
-        season_dir.mkdir(parents=True, exist_ok=True)
-        write_tvshow_nfo(album_dir / 'tvshow.nfo', album)
-        poster = album_dir / 'poster.jpg'
-        if not valid_cover(poster):
-            self._sync_cover(album, poster)
-        if pending and not metadata_only:
-            LOG.info('album=%s [%s] 开始同步: 待下载 %d/%d 集', album.id, album.title, len(pending), limit)
+        if metadata_only or active_pending or merged_file is None:
+            season_dir.mkdir(parents=True, exist_ok=True)
+            write_tvshow_nfo(album_dir / 'tvshow.nfo', album)
+            poster = album_dir / 'poster.jpg'
+            if not valid_cover(poster):
+                self._sync_cover(album, poster)
+            if active_pending and not metadata_only:
+                LOG.info('album=%s [%s] 开始同步: 待下载 %d/%d 集', album.id, album.title, len(active_pending), limit)
         for number in range(1, limit + 1):
             video = season_dir / build_episode_filename(album.title, number)
             ep = Episode(album.id, number, f'S01E{number:02d}', album.plot)
@@ -806,16 +808,9 @@ class Archiver:
                         continue
                 except Exception:
                     pass
-            if not force:
-                failed_at = self.state.episode_failed_at(album.id, number)
-                if failed_at:
-                    try:
-                        age = datetime.now(timezone.utc) - datetime.fromisoformat(failed_at)
-                    except ValueError:
-                        age = None
-                    if age is not None and age.total_seconds() < self.failure_cooldown_hours * 3600:
-                        LOG.info('album=%s ep=%s in cooldown, skipping', album.id, number)
-                        continue
+            if _cooling_down(number):
+                LOG.info('album=%s ep=%s in cooldown, skipping', album.id, number)
+                continue
             LOG.info('album=%s [%s] 第 %d/%d 集 开始下载...', album.id, album.title, number, limit)
             last = None
             succeeded = False
@@ -881,11 +876,22 @@ class Archiver:
                         LOG.warning('album=%s merging with %d failed episode(s) '
                                     'omitted (declared count may exceed served)',
                                     album.id, failed_n)
-                    merge_result = self.merge_album(album, album_dir, done_n,
-                                                   force=force)
+                    merge_result = self.merge_album(album, album_dir, force=force)
             elif conf['enabled'] and not ready:
                 LOG.info('album=%s merge not ready: %d done, %d failed, %d pending',
                          album.id, done_n, failed_n, pending_n)
+
+        if not metadata_only and merged_file is not None and merged_file.is_file():
+            # A failed retry must not leave a phantom TV folder (tvshow.nfo +
+            # episode sidecars, no video) next to the merged movie.
+            try:
+                has_video = season_dir.is_dir() and any(
+                    p.is_file() and p.suffix.lower() in ('.mp4', '.mkv', '.ts')
+                    for p in season_dir.iterdir())
+            except OSError:
+                has_video = True
+            if not has_video:
+                self._prune_empty_season(album_dir)
 
         result = {'album': asdict(album), 'directory': str(album_dir),
                   'episodes_done': done, 'metadata_only': metadata_only}
@@ -923,12 +929,9 @@ class Archiver:
                 skipped_complete += 1
                 continue
             # A merged show whose movie file is still on disk needs no detail
-            # page at all unless the user asked for this album explicitly:
-            # _complete_and_fresh cannot help here, because after merging the
-            # per-episode files are gone and the recorded counts no longer match
-            # what the site reports, so every merged show was re-fetched on every
-            # run -- 1947 detail page requests at 3s each is over an hour of
-            # pointless traffic.
+            # page while the movie covers the stored listing count and the
+            # album was checked within recheck_days; after that interval the
+            # detail page is fetched again so episodes added later are found.
             if not force and self._merged_and_intact(album_id):
                 skipped_complete += 1
                 continue
@@ -1048,7 +1051,6 @@ def run_daemon(config: dict, schedule: str, web_port: int = 7731) -> int:
         LOG.info('%s listening on http://%s:%s', name, host, port)
 
     async def serve_all():
-        import uvicorn
         configs = [uvicorn.Config(app, host=host, port=port, log_level='warning')
                    for _, app, port in servers]
         instances = [uvicorn.Server(cfg) for cfg in configs]
@@ -1160,7 +1162,6 @@ def main() -> int:
         return 0 if result['failed'] == 0 else 1
 
     if args.redownload:
-        from .core import sanitize_filename as _sanitize
         archiver = Archiver(config)
         targets: list[int] = []
         try:
@@ -1198,8 +1199,13 @@ def main() -> int:
                 archiver.state.reset_album(album_id)
                 result = archiver.sync_album(album_id, category, force=True,
                                              max_episodes=args.max_episodes)
-                if result.get('failed_episodes'):
-                    print(f'  有 {len(result["failed_episodes"])} 集失败，保留旧文件')
+                if result.get('skipped') or result.get('failed_episodes'):
+                    # Nothing usable was downloaded: keep the old file and its
+                    # records untouched instead of deleting the good copy.
+                    if result.get('failed_episodes'):
+                        print(f'  有 {len(result["failed_episodes"])} 集失败，保留旧文件')
+                    else:
+                        print('  同步被跳过（分类不匹配或无可下载内容），保留旧文件')
                     continue
                 fresh = archiver.state.merge_row(album_id)
                 new_path = Path(fresh['path']) if fresh and fresh['path'] else None
