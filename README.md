@@ -218,6 +218,27 @@ docker exec huangguo-down python -m HGXZ.cli --merge-existing --keep-episodes   
 
 不填路径时用配置里的媒体根目录，也可以显式指定：`--merge-existing /media/黄果/AI成人短剧`。
 
+### 合并后音画不同步怎么办
+
+站点连载途中会换清晰度和音频参数。同一部剧里可能前面几集是 `720x1280 / 48kHz`、后面几集是 `1080x1920 / 44.1kHz`，直接 `-c copy` 拼接会让输出流沿用首集参数，后几集的音频与画面被错解，越往后面错得越多。
+
+现在的合并会先读取每集的音频与视频参数：
+
+- **参数一致**：直接复制拼接（最快）
+- **参数不一致**：先把每集归一化到首集的音频参数与分辨率，再拼接。视频需要重编码，每集约 1 分钟，日志里会显示 `归一化 N/M 集`
+
+如果某个文件已经合坏了，可以按剧重下重修（合并后分集已删，无法就地修复）：
+
+```bash
+docker exec huangguo-down python -m HGXZ.cli --redownload 17102            # 按专辑 ID
+docker exec huangguo-down python -m HGXZ.cli --redownload 母子乱伦之夜      # 按剧名片段
+docker exec huangguo-down python -m HGXZ.cli --redownload 17102 --redownload-dry-run   # 只预览
+```
+
+它会清掉这部剧的下载记录后重新下载、重新合并，成功后把旧的坏文件连同 nfo、封面和空目录一起删掉；**如果有分集下载失败就保留旧文件**，不会让你两头空。
+
+想在 WebUI 里找到专辑 ID：专辑列表里每部剧的标题旁就是它的 `huangguo-xxxx` 编号。
+
 几点说明：
 
 - 已经合并过的剧会被自动跳过，重复执行没有副作用

@@ -823,6 +823,78 @@ jobs:
           a.state.close()
           PY
 
+      - name: 验证混合参数合并后音画仍然同步
+        run: |
+          docker exec hgxz-ci python - <<'PY'
+          import re, subprocess, pathlib
+          from HGXZ.download import merge_videos
+
+          lib = pathlib.Path('/tmp/avsync')
+          lib.mkdir(parents=True, exist_ok=True)
+
+          def ep(path, rate):
+              # 0-3s: 黑屏 + 1kHz 音；3-6s: 白屏 + 静音。音画标记都在 t=3。
+              subprocess.run([
+                  'ffmpeg','-hide_banner','-loglevel','error','-y',
+                  '-f','lavfi','-i','color=c=black:s=160x120:r=25:d=6',
+                  '-f','lavfi','-i',
+                  f'aevalsrc=if(lt(t\,3)\,0.5*sin(2*PI*1000*t)\,0):s={rate}:c=stereo:d=6',
+                  '-vf','drawbox=c=white:t=fill:enable=\'gte(t,3)\'',
+                  '-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-g','25',
+                  '-c:a','aac','-ar',str(rate),'-ac','2',str(path)], check=True)
+
+          # 前两集 48k，后两集 44.1k —— 站点连载中途换参数的实际情况
+          for i in (1, 2):
+              ep(lib/f'ep{i}.mp4', 48000)
+          for i in (3, 4):
+              ep(lib/f'ep{i}.mp4', 44100)
+
+          out = lib/'merged.mp4'
+          merge_videos([lib/f'ep{i}.mp4' for i in (1, 2, 3, 4)], out)
+          assert out.is_file(), '未生成合并文件'
+
+          def markers(args, pattern):
+              r = subprocess.run(['ffmpeg','-hide_banner','-nostats','-i',str(out)]
+                                 + args + ['-f','null','-'],
+                                 capture_output=True, text=True)
+              return [float(x) for x in re.findall(pattern,
+                                                   (r.stderr or '') + (r.stdout or ''))]
+
+          audio = markers(['-af','silencedetect=n=-40dB:d=0.4'], r'silence_start: ([0-9.]+)')
+          video = markers(['-vf','blackdetect=d=0.1:pix_th=0.1'], r'black_end:([0-9.]+)')
+          assert len(audio) >= 3 and len(video) >= 3, (audio, video)
+          # 第 2、3 个标记（分别在约 9s 与 15s）检测错位
+          for a, v in list(zip(audio, video))[1:4]:
+              assert abs(a - v) < 0.25, f'音画不同步: 音频 {a} vs 视频 {v}'
+
+          # 输出必须是统一参数
+          probe = subprocess.run(['ffprobe','-v','error','-show_entries',
+                                  'stream=codec_type,sample_rate,width,height',
+                                  '-of','csv=p=0',str(out)],
+                                 capture_output=True, text=True).stdout
+          assert '48000' in probe, probe
+          print('OK 混合参数合并后音画同步', audio, video)
+          PY
+
+      - name: 验证 reset_album 清记录保留专辑
+        run: |
+          docker exec hgxz-ci python - <<'PY'
+          import pathlib
+          from HGXZ.state import StateDB
+          st = StateDB(pathlib.Path('/tmp/reset/s.sqlite3'))
+          st.upsert_album(91,'AI成人短剧','重置剧',3,True,'/tmp/reset/短剧/重置剧 [huangguo-91]')
+          st.mark_merge(91,'/tmp/reset/m.mp4',3,500)
+          for i in (1,2,3):
+              st.mark_episode(91,i,f'/tmp/reset/e{i}.mp4','done',100)
+          assert len(st.episode_rows(91)) == 3 and st.merge_row(91) is not None
+          st.reset_album(91)
+          assert st.episode_rows(91) == [], '分集记录未清空'
+          assert st.merge_row(91) is None, '合并记录未清空'
+          assert st.album_row(91) is not None, '专辑记录不应被删除'
+          print('OK reset_album 清记录、保留专辑')
+          st.close()
+          PY
+
       - name: 验证容器日志无异常
         run: |
           docker logs hgxz-ci 2>&1 | tee /tmp/ci.log
