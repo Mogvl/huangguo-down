@@ -27,46 +27,70 @@ mkdir -p /volume1/media/黄果
 在 `/volume1/docker/huangguo-down/` 下新建 `docker-compose.yml`，内容如下（**把 `volumes` 里四个宿主机路径改成你的实际路径**）：
 
 ```yaml
+# 黄果下载 · 一键部署（只用预构建镜像，不需要源码）
+#
+#   docker compose up -d
+#
+# 想从源码构建，叠加构建覆盖文件：
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+# 或者直接跑 ./deploy.sh（会自动判断）
 services:
   hgxz:
     # CI 自动推送的多架构镜像（amd64 / arm64）
     image: ghcr.io/mogvl/huangguo-down:latest
     container_name: huangguo-down
     restart: unless-stopped
+
     ports:
       # 前端 WebUI
       - "7731:7731"
       # 后端 API（只跑接口，无页面）。不需要外部直连就整段注释掉
       - "7732:7732"
+
     environment:
       TZ: Asia/Shanghai
       # 每日自动同步时间（HH:MM，24 小时制）
       SCHEDULE: "03:30"
-      # 启动时立刻同步一次；设 0 则只在定时点跑
-      HGXZ_SYNC_ON_START: "1"
+      # 启动时是否立刻同步一次。默认 0：打开网页不会突然开始下载，
+      # 想立刻下载就点「立即同步」，或到定时点自动跑
+      HGXZ_SYNC_ON_START: "0"
       # 前端 / 后端端口
       HGXZ_PORT: "7731"
       HGXZ_API_PORT: "7732"
       # NAS 共享目录需要宽松权限，否则 Emby/Jellyfin 读不到文件
       UMASK: "000"
+      # 合并：把整部短剧的所有集拼成一个 mp4，当作电影交给 Emby
+      # enabled=1 打开；delete_episodes=1 合并后删除分集（省空间）
+      HGXZ_MERGE: "1"
+      HGXZ_MERGE_DELETE: "1"
+      # 设为 1 则只在剧集完结后才合并，连载中不合并
+      HGXZ_MERGE_ONLY_WHEN_COMPLETE: "0"
+      # 可选：站点账号。默认无需登录即可播放和下载（匿名就能拿到播放地址）；
+      # 只有站点改回要求登录、日志报 empty video_url 时才需要填写
+      HGXZ_USERNAME: ""
+      HGXZ_PASSWORD: ""
       # 可选：WebUI 共享口令，留空则不鉴权（仅建议内网使用）
       HGXZ_WEB_TOKEN: ""
       # 可选：站点需要代理时取消注释，改成局域网里的真实代理地址
       # HTTP_PROXY: "http://192.168.1.10:7890"
       # HTTPS_PROXY: "http://192.168.1.10:7890"
       # NO_PROXY: "127.0.0.1,localhost"
+
     volumes:
       # ↓↓↓ 把下面四个宿主机路径改成你 NAS 上的真实路径 ↓↓↓
+      # 目录不存在时 Docker 会自动创建，但属主是 root，建议先手动 mkdir
       - /volume1/docker/huangguo-down/config:/config
       - /volume1/docker/huangguo-down/data:/data
       - /volume1/docker/huangguo-down/logs:/logs
       - /volume1/media/黄果:/media
+
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7731/healthz"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 30s
+
     logging:
       driver: json-file
       options:
@@ -392,7 +416,7 @@ curl http://<NAS的IP>:7732/healthz   # 后端
 |---|---|---|
 | `TZ` | `Asia/Shanghai` | 容器时区，影响定时任务 |
 | `SCHEDULE` | `03:30` | 每日同步时间 `HH:MM` |
-| `HGXZ_SYNC_ON_START` | `1` | 启动时是否立即同步一次 |
+| `HGXZ_SYNC_ON_START` | `1`（compose 里为 `0`） | 启动时是否立即同步一次 |
 | `UMASK` | `022`（镜像）/ `000`（compose） | 新文件权限掩码 |
 | `PUID` / `PGID` | 空 | 以指定 uid/gid 运行（需 root 启动） |
 | `HGXZ_PORT` | `7731` | 前端 WebUI 端口 |
@@ -412,6 +436,7 @@ curl http://<NAS的IP>:7732/healthz   # 后端
 | `HGXZ_RECHECK_DAYS` | `7` | 已完结专辑复查间隔（天） |
 | `HGXZ_FAILURE_COOLDOWN_HOURS` | `24` | 失败集冷却时间（小时） |
 | `HGXZ_EPISODE_TIMEOUT` | `1800` | 单集下载超时（秒） |
+| `HGXZ_USERNAME` / `HGXZ_PASSWORD` | 空 | 可选：站点账号。默认无需登录即可播放和下载；只有站点要求登录（日志报 `empty video_url`）时才需要填写 |
 | `HGXZ_MERGE` | `0`（compose 里为 `1`） | 是否把整部剧合并成一个文件 |
 | `HGXZ_MERGE_DELETE` | `1` | 合并后是否删除分集 |
 | `HGXZ_MERGE_ONLY_WHEN_COMPLETE` | `0` | 是否只在剧集完结后合并 |
@@ -479,8 +504,9 @@ docker exec huangguo-down python -m HGXZ.cli --max-albums 3 --max-episodes 2
 | 7731 通、7732 不通 | 后端端口没映射，或 `HGXZ_API_PORT=0` 关掉了；只用 WebUI 的话这不影响使用 |
 | `SSL: UNEXPECTED_EOF_WHILE_READING` | 网络层拦截或站点限速。程序已内置 2 次重试；持续出现就调大 `HGXZ_REQUEST_INTERVAL`，或给容器配代理 |
 | 备用域名 301 跳转 | 旧镜像域名已失效，会跳转到新域名，程序自动跟随。`config.example.json` 里已加入新域名 |
-| `pull access denied for ...` | 镜像名写错（比如残留 `hgxz:nas`），或 GHCR 包是私有的需登录 |
+| `pull access denied for ...` | 镜像名写错（比如残留 `hgxz:nas`） |
 | `failed to read dockerfile: open Dockerfile` | compose 文件里带了 `build` 段但目录里没有源码；用仓库版的 `docker-compose.yml`（不含 build 段） |
+| 日志 `empty video_url` | 一般是站点接口变更，先升级到最新镜像；若确认站点改为必须登录，在 compose 里填 `HGXZ_USERNAME` / `HGXZ_PASSWORD`（可选回退） |
 | 日志 `SSL: WRONG_VERSION_NUMBER` / `404` | DNS 污染，配 `HTTP_PROXY`/`HTTPS_PROXY`，且 `NO_PROXY` 不含站点域名 |
 | 日志 `HTTP 403` | 站点风控，调大 `HGXZ_REQUEST_INTERVAL` |
 | Emby 读不到文件 | 加 `UMASK=000`，或设 `PUID`/`PGID` 为 Emby 的运行用户 |
@@ -493,7 +519,7 @@ docker exec huangguo-down python -m HGXZ.cli --max-albums 3 --max-episodes 2
 ## 已知限制
 
 - 解析依赖目标站点 DOM，站点改版会导致抓取失效（原版已有多次此类修复）。
-- 无单元测试，验证靠端到端跑一遍。
+- 没有独立单元测试框架，核心路径靠 CI 里的回归脚本（`.github/workflows/ci.yml`）和容器冒烟测试验证。
 - 封面解密使用了站点硬编码的 AES 密钥，属于绕过技术保护措施，请自行评估合规风险。
 - 内容来源为标注成人向的第三方站点，版权状态不明。
 

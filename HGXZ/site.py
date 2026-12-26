@@ -48,10 +48,10 @@ class HuangguoClient:
         # TLS resets and EOFs are usually transient (interference, flaky CDN
         # edges), so retry the same host before failing over to a mirror.
         self.attempts = max(1, int(attempts))
-        # The site started gating playback behind a login: /api/videos/<id>/play
-        # answers status=1 with an empty video_url for anonymous callers, which
-        # surfaced as "empty video_url" on every episode. Keep a cookie jar and
-        # log in when credentials are configured.
+        # Playback works anonymously through the signed playback handshake (see
+        # play_url). Credentials are an optional fallback: keep a cookie jar
+        # and log in only when username/password are configured and the
+        # anonymous response comes back without a stream URL.
         self.username = ''
         self.password = ''
         self._cookies = http.cookiejar.CookieJar()
@@ -152,8 +152,9 @@ class HuangguoClient:
     def login(self, username: str, password: str) -> bool:
         """Log in and keep the session cookie for later requests.
 
-        Anonymous playback returns metadata with an empty video_url, so without
-        this every download fails with 'empty video_url'.
+        Optional fallback only: playback normally works anonymously via the
+        playback handshake. A session is tried when credentials are configured
+        and the anonymous attempt yields no stream URL.
         """
         self.username = username or ''
         self.password = password or ''
@@ -203,13 +204,14 @@ class HuangguoClient:
         # Fall back to the old field for a site that still populates it.
         url = (data.get('video_url') or '').strip()
         if not url and not self._logged_in and self.username and self.password:
-            # The first anonymous attempt returned metadata only; log in and
-            # retry once instead of failing the whole episode.
+            # Optional fallback for a site that gates playback: log in with the
+            # configured credentials and retry once before failing.
             self.ensure_login()
             if self._logged_in:
                 return self.play_url(album_id, episode)
         if not url:
-            hint = ('（站点要求登录，请在配置里填写 site.username / site.password）'
+            hint = ('（未拿到播放地址，可能是站点接口变更；如果站点要求登录，'
+                    '可在配置里填写 site.username / site.password）'
                     if not self._logged_in else '')
             raise RuntimeError('empty video_url' + hint)
         return url

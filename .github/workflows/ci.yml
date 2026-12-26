@@ -51,6 +51,21 @@ jobs:
         run: |
           python -c "import json;json.load(open('config.example.json'));print('✓ config.example.json 是合法 JSON')"
 
+      - name: 校验 README 的 compose 示例与 docker-compose.yml 一致
+        run: |
+          python - <<'PY'
+          import pathlib, re, sys
+          readme = pathlib.Path('README.md').read_text(encoding='utf-8')
+          m = re.search(r'### 第二步：写 `docker-compose\.yml`.*?```yaml\n(.*?)\n```', readme, re.S)
+          if not m:
+              sys.exit('README 里没找到 compose 示例代码块')
+          snippet = m.group(1).strip()
+          actual = pathlib.Path('docker-compose.yml').read_text(encoding='utf-8').strip()
+          if snippet != actual:
+              sys.exit('README 的 compose 示例与 docker-compose.yml 不一致，请同步更新')
+          print('✓ README 的 compose 示例与 docker-compose.yml 一致')
+          PY
+
       - name: 校验前端引用的元素 id 都存在
         run: |
           python - <<'PY'

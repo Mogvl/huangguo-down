@@ -32,7 +32,7 @@
     "attempts": 2,
     "username": "",
     "password": "",
-    "_credentials_comment": "站点现在要求登录才返回播放地址：匿名请求 play 接口只会拿到空 video_url，下载会报 empty video_url。把账号密码填在这里，或用环境变量 HGXZ_USERNAME / HGXZ_PASSWORD。"
+    "_credentials_comment": "可选：站点账号。默认无需登录即可播放和下载（播放握手接口匿名就能返回地址）；只有站点要求登录、日志报 empty video_url 时才需要填写，也可以用环境变量 HGXZ_USERNAME / HGXZ_PASSWORD。"
   },
   "download": {
     "root": "/media",

@@ -36,7 +36,8 @@ services:
       HGXZ_MERGE_DELETE: "1"
       # 设为 1 则只在剧集完结后才合并，连载中不合并
       HGXZ_MERGE_ONLY_WHEN_COMPLETE: "0"
-      # 站点账号（必填）：站点要求登录才返回播放地址，匿名会报 empty video_url
+      # 可选：站点账号。默认无需登录即可播放和下载（匿名就能拿到播放地址）；
+      # 只有站点改回要求登录、日志报 empty video_url 时才需要填写
       HGXZ_USERNAME: ""
       HGXZ_PASSWORD: ""
       # 可选：WebUI 共享口令，留空则不鉴权（仅建议内网使用）

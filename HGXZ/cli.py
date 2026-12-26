@@ -92,7 +92,8 @@ def apply_env_overrides(config: dict) -> dict:
     attempts = _env_int('HGXZ_ATTEMPTS')
     if attempts is not None:
         site['attempts'] = attempts
-    # Playback requires a session; set these to download anything.
+    # Optional fallback only: playback works anonymously. Set these only if
+    # the site starts requiring a login.
     username = _env('HGXZ_USERNAME', 'HGXZ_USER')
     if username:
         site['username'] = username
@@ -263,8 +264,9 @@ class Archiver:
             backup_urls=site.get('backup_urls', []),
             attempts=int(site.get('attempts', 2)),
         )
-        # Playback now requires a session; anonymous play answers with an empty
-        # video_url. Log in up front when credentials are configured.
+        # Optional: log in up front only when credentials are configured.
+        # Playback works anonymously via the playback handshake; credentials
+        # are a fallback for a site that gates playback behind a login.
         if site.get('username') and site.get('password'):
             try:
                 self.client.login(site['username'], site['password'])
