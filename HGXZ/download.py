@@ -309,11 +309,24 @@ def _stream_signature(path: Path) -> dict:
 
 
 def _stream_durations(path: Path) -> tuple[float, float, float]:
-    """(video stream duration, audio stream duration, format duration)."""
+    """(video end, audio end, timeline length) on the file's timeline.
+
+    End positions include each stream's ``start_time``. Some episodes start
+    with an audio-only intro (video packets begin several seconds in), so the
+    video stream's plain duration understates where the picture actually ends;
+    the naive sum of stream durations then does not match the concatenated
+    movie and made healthy merges fail validation.
+    """
+    def _number(value) -> float:
+        try:
+            return float(value or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
     try:
         result = subprocess.run([
             'ffprobe', '-v', 'error', '-show_entries',
-            'format=duration:stream=codec_type,duration',
+            'format=start_time,duration:stream=codec_type,start_time,duration',
             '-of', 'json', str(path)
         ], check=True, capture_output=True, text=True)
         payload = json.loads(result.stdout)
@@ -321,18 +334,21 @@ def _stream_durations(path: Path) -> tuple[float, float, float]:
         return 0.0, 0.0, 0.0
     video = audio = 0.0
     for stream in payload.get('streams') or []:
-        try:
-            value = float(stream.get('duration') or 0)
-        except (TypeError, ValueError):
-            value = 0.0
+        duration = _number(stream.get('duration'))
+        if duration <= 0:
+            continue
+        start = _number(stream.get('start_time'))
+        end = start + duration
+        if end <= 0:
+            end = duration
         if stream.get('codec_type') == 'video' and not video:
-            video = value
+            video = end
         elif stream.get('codec_type') == 'audio' and not audio:
-            audio = value
-    try:
-        total = float((payload.get('format') or {}).get('duration') or 0)
-    except (TypeError, ValueError):
-        total = 0.0
+            audio = end
+    fmt = payload.get('format') or {}
+    fmt_duration = _number(fmt.get('duration'))
+    fmt_start = _number(fmt.get('start_time'))
+    total = max(fmt_duration, fmt_start + fmt_duration, video, audio)
     return video, audio, total
 
 
@@ -462,12 +478,12 @@ def merge_videos(sources: list[Path], destination: Path,
 
     source_durations = [_stream_durations(src) for src in sources]
     expected = sum(x[2] for x in source_durations)
-    expected_video = sum(x[0] for x in source_durations)
-    if any(x[0] <= 0 for x in source_durations):
-        expected_video = 0.0
-    expected_audio = sum(x[1] for x in source_durations)
-    if any(x[1] <= 0 for x in source_durations):
-        expected_audio = 0.0
+    timeline = expected
+    # A stream that is missing in any source disables its check (the concat
+    # output may legitimately lack it); otherwise every output stream should
+    # reach the end of the movie timeline.
+    check_video = all(x[0] > 0 for x in source_durations)
+    check_audio = all(x[1] > 0 for x in source_durations)
     tolerance = max(2.0, expected * 0.01)
     tail = ['-movflags', '+faststart', '-f', 'mp4', str(partial)]
 
@@ -550,24 +566,32 @@ def merge_videos(sources: list[Path], destination: Path,
             return False
         # A mis-timed stream can hide behind the other stream's duration: when
         # video collapses to 16s but audio still runs 20s the container says
-        # 20s. Check both streams against the sum of the source streams.
+        # 20s. Every stream must reach the end of the concatenated timeline.
+        # The last episode's stream may legitimately stop before its own
+        # container end (e.g. a source whose audio stops 1s before its video),
+        # so that trailing gap is allowed on top of the normal slack.
         actual_video, actual_audio, _ = _stream_durations(partial)
         slack = max(1.0, 0.05 * len(sources))
-        if expected_video > 0:
+        last_video, last_audio, last_total = source_durations[-1]
+        if check_video:
             if actual_video <= 0:
                 LOG.warning('合并结果缺少视频流，判定失败重试')
                 return False
-            if abs(actual_video - expected_video) > max(slack, expected_video * 0.002):
-                LOG.warning('合并结果视频时长 %.1fs 与分集合计 %.1fs 不符，判定失败重试',
-                            actual_video, expected_video)
+            trailing = max(0.0, last_total - last_video)
+            allowed = max(slack, timeline * 0.002) + trailing
+            if abs(actual_video - timeline) > allowed:
+                LOG.warning('合并结果视频结束时间 %.1fs 与时间轴 %.1fs 不符，判定失败重试',
+                            actual_video, timeline)
                 return False
-        if expected_audio > 0:
+        if check_audio:
             if actual_audio <= 0:
                 LOG.warning('合并结果缺少音频流，判定失败重试')
                 return False
-            if abs(actual_audio - expected_audio) > max(slack, expected_audio * 0.002):
-                LOG.warning('合并结果音频时长 %.1fs 与分集合计 %.1fs 不符，判定失败重试',
-                            actual_audio, expected_audio)
+            trailing = max(0.0, last_total - last_audio)
+            allowed = max(slack, timeline * 0.002) + trailing
+            if abs(actual_audio - timeline) > allowed:
+                LOG.warning('合并结果音频结束时间 %.1fs 与时间轴 %.1fs 不符，判定失败重试',
+                            actual_audio, timeline)
                 return False
         return True
 
